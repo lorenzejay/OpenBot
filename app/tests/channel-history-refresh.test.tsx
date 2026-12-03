@@ -17,6 +17,7 @@ import {
 } from "@/lib/channels/queries";
 import { applyChannelEvent } from "@/lib/channels/use-channel-events";
 import { generativeUiProviderOptions, OPENBOT_UI } from "@/lib/copilot/a2ui";
+import { forgetTranscripts } from "@/lib/copilot/kept-transcripts";
 import { queryClient } from "@/query-client";
 import { MY_CAPABILITIES_PATH } from "./admin-settings-api";
 import { botGrantsPath, botGrantsResponse } from "./bot-grants-api";
@@ -69,6 +70,8 @@ const oneHole =
 let originalFetch: typeof fetch;
 let history: (threadId: string) => Promise<Response>;
 let historyReads: string[];
+/** The address of each history read, for what it asked after. */
+let historyAsked: URL[] = [];
 let gatewaySnapshot: readonly Message[] = [];
 let runRequests: { path: string; input: RunAgentInput }[] = [];
 let activityRequests: ActivityRequest[] = [];
@@ -170,6 +173,7 @@ beforeAll(() => {
         const threadId = match[1];
         if (!threadId) throw new Error("Missing fixture thread id");
         historyReads.push(threadId);
+        historyAsked.push(url);
         return history(threadId);
       }
       throw new Error(`Unexpected fixture request: ${url.pathname}`);
@@ -235,6 +239,7 @@ function mounting(
   generativeUi = false,
 ) {
   historyReads = [];
+  historyAsked = [];
   gatewaySnapshot = snapshot;
   runRequests = [];
   activityRequests = [];
@@ -1216,6 +1221,43 @@ test("a first ready stale refresh still retries and renders a later stored messa
   ]);
 }, 3000);
 
+/*
+ * A BOT'S LINE ALREADY ON SCREEN IS READ FOR ONCE. The list announces every Bot reply, and the
+ * conversation reads its history to bring the reply in. When the reply is already there (it streamed
+ * in, or an earlier read brought it), the read brings nothing new, and that used to count as the store
+ * being behind: the whole history was read twice more, 750 ms and 1.5 s later, for every reply. On a
+ * long conversation that is the store building hundreds of messages three times over for nothing.
+ */
+test("a Bot's reply the list announces, already on screen, is read for once in a long conversation, not three times", async () => {
+  const long: Message[] = Array.from({ length: 400 }, (_, turn) =>
+    turn % 2 === 0
+      ? { id: `asked-${turn}`, role: "user", content: `Question ${turn}` }
+      : {
+          id: `answered-${turn}`,
+          role: "assistant",
+          content: `Answer ${turn}: ${"the details of the answer ".repeat(20)}`,
+        },
+  );
+  const newest = long.at(-1) as Message & { content: string };
+  const view = mounting(async () => stored(long), long);
+  await view.findByText(/Answer 399:/);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+  });
+  const before = historyReads.length;
+
+  // The list announces the reply on screen, cut as the list cuts it: the conversation reads once,
+  // and that read is the last.
+  await announce(1, channel, { text: `${newest.content.slice(0, 199)}…` });
+  await waitFor(() => expect(historyReads.length - before).toBe(1));
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+  });
+  expect(historyReads.length - before).toBe(1);
+  expect(currentAgent().messages).toHaveLength(400);
+  expect(view.queryByText(unavailable)).toBeNull();
+}, 10_000);
+
 test("mixed history, exhausted failure, and recovery update the notice without duplicating messages", async () => {
   const view = await mounted();
   await act(async () => currentAgent().addMessage(local));
@@ -1475,3 +1517,136 @@ test.each(["mount", "refresh"])(
     expect(currentAgent().messages).toEqual([initial, local, fresh]);
   },
 );
+
+/** Whether a click on `element` is held back, as the transcript's read-only rows hold it. */
+function pressHeld(element: Element): boolean {
+  const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+  element.dispatchEvent(click);
+  return click.defaultPrevented;
+}
+
+/**
+ * Going back to a conversation shows it at once. It used to be drawn from nothing each time: an empty
+ * transcript while the join and the history read ran one after the other, then every message sliding
+ * in again. What it showed the last time stays on screen while that happens, and the history read,
+ * which still runs, brings in what is new.
+ */
+test("a conversation opened again shows what it showed last time before its history answers", async () => {
+  const first = await mounted();
+  first.unmount();
+
+  let answer: (response: Response) => void = () => {};
+  const view = mounting(
+    () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  );
+
+  // The history read has not answered: this is what was kept.
+  const kept = await view.findByText("Stored opening");
+  // Seen, not used: a press on it would act on a conversation the agent has not restored yet.
+  expect(pressHeld(kept)).toBe(true);
+  // Already the conversation on screen, so it does not slide in as a conversation opened afresh does.
+  expect(kept.closest(".history-arrive")).toBeNull();
+
+  await act(async () => answer(stored([initial, fresh])));
+  expect(await view.findByText("Fresh stored reply")).toBeTruthy();
+  expect(pressHeld(view.getByText("Stored opening"))).toBe(false);
+});
+
+test("a conversation never opened shows nothing of its history before the history answers", async () => {
+  let answer: (response: Response) => void = () => {};
+  const view = mounting(
+    () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  );
+  await waitFor(() => expect(historyReads).toEqual([channel.threadId]));
+
+  expect(view.queryByText("Stored opening")).toBeNull();
+
+  await act(async () => answer(stored([initial])));
+  const opened = await view.findByText("Stored opening");
+  // Opened afresh, its history slides in (the contrast to the test above).
+  expect(opened.closest(".history-arrive")).not.toBeNull();
+});
+
+/**
+ * A conversation opened again reads only what is new: it asks after the message before its newest
+ * turn, and shows what it kept up to there with what the server sent after it.
+ */
+test("a conversation opened again asks only for what is new, and shows it after what it kept", async () => {
+  const first = mounting(async () => stored([initial, local]));
+  await first.findByText("Local message stays");
+  first.unmount();
+
+  const view = mounting(async () =>
+    NativeResponse.json({
+      messages: [local, fresh],
+      after: { messageId: initial.id, found: true },
+    }),
+  );
+
+  expect(await view.findByText("Fresh stored reply")).toBeTruthy();
+  expect(historyAsked[0]?.searchParams.get("after")).toBe(initial.id);
+  // What was kept up to the anchor is still there, once.
+  expect(view.getAllByText("Stored opening")).toHaveLength(1);
+  expect(view.getAllByText("Local message stays")).toHaveLength(1);
+});
+
+/*
+ * THE CONVERSATION OPEN AT SIGN-OUT IS NOT KEPT EITHER. Signing out lets every kept conversation go
+ * (`signOutMutationOptions`), and only then goes to the sign-in screen, which is what closes the
+ * conversation on screen. It was kept as it closed, after the store had been emptied, so the next
+ * person in this page found it drawn on opening it. Switching organization goes the same way: the
+ * store is emptied as the organization changes, and the conversation closes after.
+ */
+test("a conversation open while everything kept is let go is not kept as it closes", async () => {
+  const first = await mounted();
+  // As signing out, or a change of organization, does while the conversation is still on screen.
+  forgetTranscripts();
+  first.unmount();
+
+  let answer: (response: Response) => void = () => {};
+  const view = mounting(
+    () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  );
+  await waitFor(() => expect(historyReads).toEqual([channel.threadId]));
+
+  expect(view.queryByText("Stored opening")).toBeNull();
+
+  await act(async () => answer(stored([initial])));
+  expect(await view.findByText("Stored opening")).toBeTruthy();
+});
+
+/*
+ * THE NOTICE OF AN UNREADABLE MESSAGE STAYS ON REOPEN. A read after the anchor counts only what
+ * follows it, and the kept copy holds only the readable messages, so a message before the anchor that
+ * could not be read went uncounted and the notice under the history went with it. A conversation
+ * kept with any unreadable message reads its whole history again, which counts them.
+ */
+test("a conversation with an unreadable message still says so when it is opened again", async () => {
+  forgetTranscripts();
+  const whole = async () => stored([initial, broken, local]);
+  const first = mounting(whole);
+  await first.findByText(oneHole);
+  first.unmount();
+
+  const view = mounting(async () =>
+    historyAsked.at(-1)?.searchParams.has("after")
+      ? NativeResponse.json({
+          messages: [local, fresh],
+          after: { messageId: initial.id, found: true },
+        })
+      : stored([initial, broken, local, fresh]),
+  );
+
+  expect(await view.findByText("Fresh stored reply")).toBeTruthy();
+  expect(await view.findByText(oneHole)).toBeTruthy();
+  expect(historyAsked[0]?.searchParams.has("after")).toBe(false);
+});

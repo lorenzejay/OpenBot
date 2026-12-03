@@ -82,12 +82,10 @@ class VersionServer extends FakeServer {
 
 /**
  * The Routines page drawn: its heading, as the page says it (routines-home.test.tsx holds the
- * words). It was "Routines" until the page became one box and its groups.
+ * words).
  */
 async function routinesPage(page: Page): Promise<void> {
-  await page
-    .getByRole("heading", { level: 1, name: "Give your Bots some work" })
-    .waitFor();
+  await page.getByRole("heading", { level: 1, name: "Routines" }).waitFor();
 }
 
 /** The strip as the window shows it: in the sheet at a phone's width, which the person opens. */
@@ -211,7 +209,7 @@ describe.skipIf(!asked)("the version on the strip", () => {
               cut: false,
               inside: true,
               underAvatar: true,
-              fontSize: "10px",
+              fontSize: "12px",
             });
             if (!("lines" in sits)) throw new Error("no version on the strip");
             expect(sits.centred).toBeLessThanOrEqual(1);

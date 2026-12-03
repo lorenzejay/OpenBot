@@ -72,7 +72,7 @@ export const getGetNotificationSettingsUrl = (
 };
 
 /**
- * Return which ways of reaching the person each kind of update may use, for every one of their Bots at once: progress, decisions, questions, and what their Bots' check-ins found. A kind the person never chose for goes every way they can be reached. Only the person themselves may read them.
+ * Return which ways of reaching the person each kind of update may use, for every one of their Bots at once: progress, decisions, questions, and what their Bots' check-ins found. For an admin, also where they hear that someone asked for access to an app, and the ways this deployment can tell them. A kind the person never chose for goes every way they can be reached. Only the person themselves may read them.
  * @summary Read where a person's updates go
  */
 export const getNotificationSettings = async (
@@ -915,7 +915,7 @@ export const getListNotificationTransportsUrl = (
 };
 
 /**
- * Return the ways this deployment can reach a person outside OpenBot. One appears only once it is set up where OpenBot runs: push is always there for browsers (web push, saveWebPushSubscription) and reaches phones once the OpenBot phone app's project is set up, Slack and Microsoft Teams need the OpenTag pairing, and text messages need Twilio. A person's settings keep their choice for one that is not, for when it is. A missing cursor starts at the first page and nextCursor null ends the list.
+ * Return the ways this deployment can reach a person outside OpenBot. One appears only once it is set up where OpenBot runs: push is always there for browsers (web push, saveWebPushSubscription) and reaches phones once OpenBot Mobile's project is set up, Slack and Microsoft Teams need the OpenTag pairing, and text messages need Twilio. A person's settings keep their choice for one that is not, for when it is. A missing cursor starts at the first page and nextCursor null ends the list.
  * @summary List the ways OpenBot can reach people here
  */
 export const listNotificationTransports = async (

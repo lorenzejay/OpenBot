@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import {
+  ANSWER_PROMPT,
   QuestionNotice,
   type WaitingQuestion,
 } from "@/components/approvals/question-notice";
@@ -14,9 +15,9 @@ import {
 } from "@/components/ui/message";
 import { agentListQueryOptions } from "@/lib/agents/queries";
 import {
-  type ApprovalInboxData,
+  type ApprovalQueueData,
   answerPersonQuestionMutationOptions,
-  approvalInboxOptions,
+  approvalQueueOptions,
 } from "@/lib/approvals";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import {
@@ -40,6 +41,7 @@ import { ChannelAvatar } from "./avatar";
 import { RestoringTranscript } from "./chat-transcript";
 import { Composer, toAgentOptions } from "./composer";
 import { ComposerColumn, transcriptColumn } from "./conversation-columns";
+import { PictureFileCard } from "./generated-image-card";
 import { SentFileCard } from "./sent-file-card";
 import { TeamBotConsentCard } from "./team-bot-consent";
 
@@ -77,7 +79,7 @@ export function GroupChat({ channelId }: { channelId: string }) {
     (message) => message.status === "running" || message.status === "queued",
   );
 
-  const inbox = useQuery(approvalInboxOptions());
+  const inbox = useQuery(approvalQueueOptions());
   const question = groupQuestion(inbox.data, channelId);
   // The Bot whose conversation it is: for a hand-off, the one that handed the work on.
   const askerId = question?.conversationBotId ?? question?.botId;
@@ -93,14 +95,15 @@ export function GroupChat({ channelId }: { channelId: string }) {
     });
   };
   /*
-   * The inbox is read every 10 s, and a Bot that asks ends its turn on the question. Read again the
-   * moment the Bots stop, so the question is above the composer when the reply that asks it is.
+   * The inbox is read again on the server's word that it changed, and a Bot that asks ends its turn
+   * on the question. Read again the moment the Bots stop too, so the question is above the composer
+   * when the reply that asks it is, whichever arrives first.
    */
   const wasWorking = useRef(working);
   useEffect(() => {
     if (wasWorking.current && !working)
       void queryClient.invalidateQueries({
-        queryKey: approvalInboxOptions().queryKey,
+        queryKey: approvalQueueOptions().queryKey,
       });
     wasWorking.current = working;
   }, [working, queryClient]);
@@ -268,6 +271,8 @@ export function GroupChat({ channelId }: { channelId: string }) {
           pending={send.isPending || answer.isPending || working}
           autoFocus
           draftKey={`conversation:${channelId}`}
+          // While it waits, what is sent next answers it (below), and the box says so.
+          {...(question ? ANSWER_PROMPT : {})}
           onSubmit={async (draft) => {
             if (!draft.text) return;
             if (question && (!draft.agentId || draft.agentId === askerId)) {
@@ -291,7 +296,7 @@ export function GroupChat({ channelId }: { channelId: string }) {
  * thread of its own, so it is found by the conversation, not by a thread.
  */
 export function groupQuestion(
-  inbox: ApprovalInboxData | undefined,
+  inbox: ApprovalQueueData | undefined,
   channelId: string,
 ): WaitingQuestion | undefined {
   return inbox?.questions.find((question) => question.channelId === channelId);
@@ -389,7 +394,8 @@ function GroupLine({
           </p>
         ) : message.status === "failed" ? (
           <p className="text-sm text-destructive" role="alert">
-            {message.text || "This Bot couldn't answer."}
+            {message.text ||
+              "This Bot couldn't answer. Send your message again."}
           </p>
         ) : (
           <>
@@ -413,11 +419,16 @@ function GroupLine({
             {/*
              * The files the Bot sent from its computer with this reply, each as the card a
              * conversation of its own draws, under its words: the reply is all a group keeps of a
-             * turn, so without them the file was a name in the words and nothing to open.
+             * turn, so without them the file was a name in the words and nothing to open. A picture
+             * is the picture card, as a picture a Bot makes is in a conversation of its own.
              */}
-            {message.files?.map((file) => (
-              <SentFileCard file={file} key={file.attachmentId} />
-            ))}
+            {message.files?.map((file) =>
+              file.mimeType.toLowerCase().startsWith("image/") ? (
+                <PictureFileCard file={file} key={file.attachmentId} />
+              ) : (
+                <SentFileCard file={file} key={file.attachmentId} />
+              ),
+            )}
           </>
         )}
       </MessageContent>

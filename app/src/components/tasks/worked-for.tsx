@@ -17,12 +17,14 @@ import {
 import {
   stepsUnderWay,
   type TranscriptItem,
+  WorkAppIcons,
   WorkingNow,
 } from "@/components/channels/tool-activity";
 import { ToolLine } from "@/components/channels/tool-line";
-import { type ApprovalInboxData, approvalInboxOptions } from "@/lib/approvals";
+import { type ApprovalQueueData, approvalQueueOptions } from "@/lib/approvals";
 import { briefDuration, useSecondsSince } from "@/lib/elapsed";
 import { FolderNamesContext } from "@/lib/folders/folder-steps";
+import { researchRoleOfCall } from "@/lib/plugins/research-results";
 import { subscribeToQueryCache } from "@/lib/query-cache-store";
 import {
   type BotTask,
@@ -54,7 +56,7 @@ const NOTHING_TO_LEAVE = () => undefined;
 export function useWaitingToolCalls(
   client: QueryClient | undefined,
 ): ReadonlySet<string> {
-  const key = approvalInboxOptions().queryKey;
+  const key = approvalQueueOptions().queryKey;
   // Told after a render that changed the cache, not during it: see `subscribeToQueryCache`.
   const subscribe = useCallback(
     (change: () => void) =>
@@ -62,7 +64,7 @@ export function useWaitingToolCalls(
     [client],
   );
   const inbox = useSyncExternalStore(subscribe, () =>
-    client?.getQueryData<ApprovalInboxData>(key),
+    client?.getQueryData<ApprovalQueueData>(key),
   );
   return useMemo(() => {
     const ids = (inbox?.requests ?? []).flatMap((request) =>
@@ -229,12 +231,31 @@ function WorkLine({
         folders,
       )
     : [];
+  const apps = work.rows.flatMap(({ item }) => {
+    const tools =
+      item.kind === "tools" ? item.steps : item.kind === "tool" ? [item] : [];
+    return tools.flatMap(({ toolCall }) => {
+      const name = toolCall.function.name;
+      const [namespace, appId, action] = name.split("__");
+      return namespace === "mcp" && appId && action && !researchRoleOfCall(name)
+        ? [appId]
+        : [];
+    });
+  });
   return (
     <div data-slot="worked-for" data-running={running || undefined}>
       <ToolLine
         bare
+        /*
+         * A finished turn's rows are drawn once it is opened: a long turn's run to thousands of
+         * steps (`useDrawnOnceOpened`). Not while it runs: a step under way reports to the computer
+         * panel from its row (`useReportsDesktopActivity`), folded or not.
+         */
+        drawnWhenOpened={!running}
+        icon={apps.length ? <WorkAppIcons names={apps} /> : undefined}
         label={text}
         running={running}
+        openKey={work.id}
         live={underWay.length ? <WorkingNow steps={underWay} /> : undefined}
       >
         <div className="space-y-3 py-1 text-sm">{children}</div>

@@ -5,6 +5,7 @@
 mod connected_ipc {
     use super::*;
     use openbot_desktop_lib::connected::{choice, credentials};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     const SETUP: &str = if cfg!(any(windows, target_os = "android")) {
@@ -115,6 +116,7 @@ mod connected_ipc {
                     mode,
                     address: Some(address.into()),
                     organization_id: organization.map(str::to_owned),
+                    window: None,
                 },
             )
             .unwrap();
@@ -249,6 +251,43 @@ mod connected_ipc {
         }
     }
 
+    /// The first screen hands Connect the screen it was pressed on and how long it has waited
+    /// (`useConnectToOpenBot` sends `screen` and `waitedMs`), and a connection that works is
+    /// counted `completed` from them. Under any other name they would be dropped and nothing
+    /// counted, so these are the names read: a screen that is not one of the two, or a time that
+    /// is not a number, is refused before anything is tried.
+    #[test]
+    fn connect_reads_the_screen_and_the_wait_by_the_names_the_window_sends() {
+        let shell = Connected::new();
+        let connect = |args| shell.ask_with(SETUP, "connect_to_openbot", args);
+        // Taken: the blank address is what is refused, as the sentence the window shows.
+        for screen in ["cloud", "connect_openbot"] {
+            let answered = connect(serde_json::json!({
+                "address": "",
+                "screen": screen,
+                "waitedMs": 400
+            }));
+            assert!(
+                answered
+                    .as_ref()
+                    .is_err_and(|problem| problem.get("said").is_some()),
+                "{screen}: {answered:?}"
+            );
+        }
+        // The window's own names are read: anything but a closed screen and a number in them is
+        // refused as it arrives.
+        for args in [
+            serde_json::json!({ "address": "", "screen": "account_menu", "waitedMs": 400 }),
+            serde_json::json!({ "address": "", "screen": "cloud", "waitedMs": "400 ms" }),
+        ] {
+            let answered = connect(args.clone());
+            assert!(
+                answered.as_ref().is_err_and(serde_json::Value::is_string),
+                "{args}: {answered:?}"
+            );
+        }
+    }
+
     /// OpenBot's page, served through the relay, may ask where it runs, sign out, change the
     /// connection and name the organisation. A page on another loopback port may not.
     #[test]
@@ -280,11 +319,24 @@ mod connected_ipc {
         // And each is one of the plugin's own commands, built with a permission of its own.
         let build = include_str!("../build.rs");
         let page_source = include_str!("desktop_page.rs");
-        for command in ["connection", "sign_out", "change_connection", "set_organization"] {
+        for command in [
+            "connection",
+            "sign_out",
+            "change_connection",
+            "set_organization",
+            "sign_in_with_browser",
+            "window_sign_in_failed",
+            "open_in_browser",
+        ] {
             assert!(build.contains(&format!("\"{command}\",")), "{command}");
             assert!(
-                page_source.contains(&format!("async fn {command}(")),
+                page_source.contains(&format!("async fn {command}("))
+                    || page_source.contains(&format!("async fn {command}<")),
                 "{command}"
+            );
+            assert!(
+                page_source.contains(&format!("            {command},\n")),
+                "{command} is not in the plugin's handler"
             );
             assert!(desktop_page::PERMISSIONS.contains(
                 &format!("openbot-desktop:allow-{}", command.replace('_', "-")).as_str()
@@ -483,7 +535,7 @@ mod connected_ipc {
         let local = Connected::new();
         let local_root = base.join("OpenBot on this computer");
         remember_selected_root(&local.app.state::<Shell>(), &local_root);
-        let status = tauri::async_runtime::block_on(desktop_status(local.handle().clone(), None))
+        let status = tauri::async_runtime::block_on(desktop_status_for(local.handle().clone(), None, false))
             .unwrap();
         assert_eq!(
             serde_json::to_value(&status).unwrap()["root"],
@@ -499,7 +551,7 @@ mod connected_ipc {
         assert!(desktop_connected::is_connected(shell.handle()));
 
         // The page's status: the app's own facts, and nothing of an OpenBot here.
-        let status = tauri::async_runtime::block_on(desktop_status(shell.handle().clone(), None))
+        let status = tauri::async_runtime::block_on(desktop_status_for(shell.handle().clone(), None, false))
             .unwrap();
         let status = serde_json::to_value(&status).unwrap();
         assert_eq!(status["openbotRunning"], false);
@@ -754,7 +806,7 @@ mod connected_ipc {
         assert_eq!(shell.window.url().unwrap().as_str(), SETUP);
         let said = serde_json::json!({
             "kind": "session-ended",
-            "message": "Your sign-in to openbot.example.com has ended. Sign in again to keep going."
+            "message": "The OpenBot at openbot.example.com ended your sign-in. You may have signed out somewhere else, or an admin changed your access. Sign in again to keep going."
         });
         let event: serde_json::Value =
             serde_json::from_str(&events.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
@@ -766,6 +818,262 @@ mod connected_ipc {
         );
         // Still the choice: setup shows the connect screen with the address filled in.
         assert_eq!(choice::read(&shell.config).connected_to(), Some(ADDRESS));
+    }
+
+    /// What the stand-in below answers: the token endpoint, and `/api/copilotkit/info`.
+    #[derive(Clone)]
+    enum TokenAnswer {
+        /// A grant, with a new refresh token each time.
+        Grant,
+        /// 400 `invalid_grant`: OpenBot calling the sign-in dead.
+        InvalidGrant,
+        /// This status and an HTML page, as a gateway, a proxy or a Wi-Fi network's sign-in
+        /// page answers.
+        Page(u16),
+    }
+
+    struct Stand {
+        token: TokenAnswer,
+        info: u16,
+        issued: usize,
+    }
+
+    /// An OpenBot stand-in on 127.0.0.1 for the sign-in's own requests: the token endpoint and
+    /// `GET /api/copilotkit/info`, answering as `stand` says when each request arrives. Anything
+    /// else is a 200 page, as a Wi-Fi network's sign-in page answers every address.
+    fn token_stand_in(stand: Arc<Mutex<Stand>>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let path = first.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let (status, kind, body) = {
+                    let mut stand = stand.lock().unwrap();
+                    if path == "/api/auth/oauth2/token" {
+                        match stand.token.clone() {
+                            TokenAnswer::Grant => {
+                                stand.issued += 1;
+                                let n = stand.issued;
+                                (
+                                    200,
+                                    "application/json",
+                                    format!(
+                                        r#"{{"access_token":"oba_{n}{}","refresh_token":"obr_{n}{}","expires_in":3600}}"#,
+                                        "a".repeat(32),
+                                        "r".repeat(32)
+                                    ),
+                                )
+                            }
+                            TokenAnswer::InvalidGrant => (
+                                400,
+                                "application/json",
+                                r#"{"error":"invalid_grant"}"#.to_owned(),
+                            ),
+                            TokenAnswer::Page(status) => (
+                                status,
+                                "text/html",
+                                "<html><body>Sign in to the Wi-Fi</body></html>".to_owned(),
+                            ),
+                        }
+                    } else if path == "/api/copilotkit/info" {
+                        (stand.info, "application/json", r#"{"id":"person-1"}"#.to_owned())
+                    } else {
+                        (
+                            200,
+                            "text/html",
+                            "<html><body>Sign in to the Wi-Fi</body></html>".to_owned(),
+                        )
+                    }
+                };
+                // Over its limit for a second, the shortest wait the app keeps to.
+                let wait = if status == 429 { "retry-after: 1\r\n" } else { "" };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+                         {wait}connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        address
+    }
+
+    /// A sign-in to the stand-in at `address`, saved in `store` and made current, as a launch
+    /// makes it.
+    fn signed_in_at(
+        address: &str,
+        store: &credentials::Store,
+    ) -> Arc<openbot_desktop_lib::connected::sign_in::Session> {
+        store.set(address, &format!("obr_saved{}", "s".repeat(32))).unwrap();
+        let metadata = openbot_desktop_lib::connected::address::Metadata {
+            authorization_endpoint: format!("{address}/api/auth/oauth2/authorize"),
+            token_endpoint: format!("{address}/api/auth/oauth2/token"),
+            revocation_endpoint: None,
+            end_session_endpoint: None,
+            scopes: vec!["openid".into(), "offline_access".into()],
+            window: None,
+        };
+        Arc::new(
+            openbot_desktop_lib::connected::sign_in::resume(address, &metadata, store.clone())
+                .unwrap(),
+        )
+    }
+
+    /**
+    OpenBot's page was refused as not signed in, and asks the desktop (`sign_in_refused`) rather
+    than signing it out. The desktop asks OpenBot. Only OpenBot refusing the sign-in ends it, an
+    `invalid_grant` to the refresh or a 401 to the token it has just issued: then the page is
+    answered, the stored sign-in is forgotten, the relay stops, and the setup window says why. A
+    5xx, a 429, a Wi-Fi network's sign-in page (a 200 or a 302) and a refused connection keep it,
+    and the page is told `unreachable`; OpenBot taking the new token keeps it, and the page is told
+    `signed-in`.
+    */
+    #[test]
+    fn a_page_refused_as_signed_out_asks_the_desktop_which_ends_it_only_when_openbot_refuses_it() {
+        let stand = Arc::new(Mutex::new(Stand {
+            token: TokenAnswer::Grant,
+            info: 200,
+            issued: 0,
+        }));
+        let address = token_stand_in(stand.clone());
+        let shell = Connected::with_page_plugin(
+            tauri::plugin::Builder::<tauri::test::MockRuntime>::new(desktop_page::PLUGIN)
+                .invoke_handler(tauri::generate_handler![desktop_page::sign_in_refused])
+                .build(),
+        );
+        shell.choose(choice::Mode::Connected, &address, None);
+        let page = Mutex::new(desktop_connected::show_for_test(
+            shell.handle(),
+            signed_in_at(&address, &shell.store),
+        ));
+        let ask = || {
+            let page = format!("{}/settings", page.lock().unwrap());
+            shell.ask(&page, "plugin:openbot-desktop|sign_in_refused")
+        };
+        let stored = || shell.store.get(&address).unwrap();
+        let kept = |answered: Result<serde_json::Value, serde_json::Value>, marker: &str| {
+            let said = answered.expect_err("kept, so refused").to_string();
+            eprintln!("kept: {said}");
+            assert!(said.contains(marker), "{marker}: {said}");
+            assert!(stored().is_some(), "the sign-in was forgotten");
+            assert_eq!(
+                desktop_connected::connected_address(shell.handle()).as_deref(),
+                Some(address.as_str()),
+                "the relay stopped"
+            );
+            assert_eq!(
+                shell.ask(SETUP, "take_connection_notice"),
+                Ok(serde_json::Value::Null)
+            );
+        };
+
+        // OpenBot takes the new token.
+        kept(ask(), "signed-in");
+        // The refresh answered by something other than OpenBot's refusal.
+        // A 429 is waited out as OpenBot asked (a second here) before the next refresh.
+        let over_the_limit = |status: u16| {
+            if status == 429 {
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+        };
+        for status in [500, 502, 503, 504, 429, 200, 302] {
+            stand.lock().unwrap().token = TokenAnswer::Page(status);
+            kept(ask(), "unreachable");
+            over_the_limit(status);
+        }
+        // The check of the new token, the same.
+        stand.lock().unwrap().token = TokenAnswer::Grant;
+        for status in [500, 503, 429] {
+            stand.lock().unwrap().info = status;
+            kept(ask(), "unreachable");
+            over_the_limit(status);
+        }
+
+        // A 401 to the token OpenBot has just issued: ended, and said why.
+        stand.lock().unwrap().info = 401;
+        assert_eq!(ask(), Ok(serde_json::Value::Null));
+        assert_eq!(stored(), None);
+        assert_eq!(desktop_connected::connected_address(shell.handle()), None);
+        assert_eq!(shell.window.url().unwrap().as_str(), SETUP);
+        let host = openbot_desktop_lib::connected::host_of(&address);
+        assert_eq!(
+            shell.ask(SETUP, "take_connection_notice"),
+            Ok(serde_json::json!({
+                "kind": "session-ended",
+                "message": format!(
+                    "The OpenBot at {host} ended your sign-in. You may have signed out somewhere \
+                     else, or an admin changed your access. Sign in again to keep going."
+                )
+            }))
+        );
+
+        // And `invalid_grant` to the refresh, on a sign-in made again.
+        stand.lock().unwrap().info = 200;
+        *page.lock().unwrap() =
+            desktop_connected::show_for_test(shell.handle(), signed_in_at(&address, &shell.store));
+        stand.lock().unwrap().token = TokenAnswer::InvalidGrant;
+        assert_eq!(ask(), Ok(serde_json::Value::Null));
+        assert_eq!(stored(), None);
+        assert_eq!(
+            shell
+                .ask(SETUP, "take_connection_notice")
+                .unwrap()["kind"],
+            "session-ended"
+        );
+
+        // The relay's page is no longer trusted once it stopped, so it can't ask at all; and the
+        // desktop, asked with nothing showing, keeps what is saved.
+        assert!(ask().is_err());
+        shell.store.set(&address, "obr_kept").unwrap();
+        let said = desktop_connected::sign_in_refused_now(shell.handle()).expect_err("kept");
+        assert!(said.starts_with("unreachable"), "{said}");
+        assert_eq!(stored().as_deref(), Some("obr_kept"));
+    }
+
+    /**
+    At a launch with a saved sign-in, a Wi-Fi network's sign-in page answers in place of OpenBot.
+    The address was an OpenBot when the person signed in, so it is said as out of reach, never as
+    no OpenBot there, and the sign-in is kept for when the network lets OpenBot through.
+    */
+    #[test]
+    fn a_launch_behind_a_wifi_sign_in_page_is_out_of_reach_and_keeps_the_sign_in() {
+        let stand = Arc::new(Mutex::new(Stand {
+            token: TokenAnswer::Page(200),
+            info: 200,
+            issued: 0,
+        }));
+        let address = token_stand_in(stand);
+        let shell = Connected::new();
+        shell.choose(choice::Mode::Connected, &address, None);
+        shell.store.set(&address, "obr_saved").unwrap();
+        let problem = shell
+            .ask(SETUP, "show_connected")
+            .expect_err("the Wi-Fi's page is not OpenBot");
+        eprintln!("show_connected behind a Wi-Fi sign-in page: {problem}");
+        assert_eq!(problem["kind"], "unreachable", "{problem}");
+        assert_eq!(
+            shell.store.get(&address).unwrap().as_deref(),
+            Some("obr_saved")
+        );
     }
 
     /// Settings' Change, while connected: signed out, still connected to the address, and setup
@@ -972,13 +1280,13 @@ mod connected_ipc {
             let built = &menus[menus.find(entries).unwrap()..];
             let branches = built.find("if connected {").unwrap();
             let entry = built
-                .find("fill_menu_entry(")
+                .find("resume_menu_entry(")
                 .unwrap_or_else(|| panic!("{entries} lacks Allow 1Password Fills Again"));
             assert!(entry < branches, "{entries}: read before the branches split");
-            // Offered only while paused: the gate's own answer, as it is, is the argument.
+            // Offered only while paused and turned on: `resume_menu_entry` asks the gate and the switch.
             assert!(
                 built[entry..]
-                    .starts_with("fill_menu_entry(desktop_onepassword::gate(app).is_paused())"),
+                    .starts_with("resume_menu_entry(app)"),
                 "{entries}: offered only while paused: {}",
                 &built[entry..entry + 80]
             );
@@ -1016,6 +1324,10 @@ mod connected_ipc {
         assert_eq!(
             statements,
             [
+                "// Nothing of 1Password is offered while fills are turned off, so a stale menu lifts nothing.",
+                "if !desktop_onepassword::enabled(app) {",
+                "return;",
+                "}",
                 "desktop_onepassword::gate(app).resume();",
                 "desktop_onepassword::menu_refresh(app).now();"
             ],
@@ -1297,10 +1609,12 @@ mod connected_ipc {
         let connect = body("connect_now");
         assert!(connect.contains("open_in_browser(authorize)"));
         assert_eq!(connect.matches(".sign_out(keep_browser)").count(), 2);
-        let sign_out = body("sign_out_now");
-        assert!(sign_out.contains("live.session.sign_out(open_in_browser)"));
+        let sign_out = body("sign_out_with");
+        // Opened on a thread of its own: a sign-out never waits on the browser.
+        assert!(sign_out.contains(".sign_out(sign_in::without_waiting(open_in_browser))"));
         let saved = &sign_out[sign_out.find("sign_in::sign_out_saved(").unwrap()..];
-        assert!(saved[..saved.find(") {").unwrap()].contains("open_in_browser"));
+        assert!(saved[..saved.find(") {").unwrap()]
+            .contains("sign_in::without_waiting(open_in_browser)"));
         assert_eq!(source.matches("tauri_plugin_opener::open_url(").count(), 1);
         assert!(body("open_in_browser").contains("if cfg!(test) {"));
         for caller in [
@@ -1311,8 +1625,15 @@ mod connected_ipc {
         ] {
             assert!(body(caller).contains("sign_out_now("), "{caller}");
         }
+        // The page's Sign out goes the same way through the relay; with the window signed in at
+        // OpenBot's own origin, the page has signed out there itself (`sign_out_after_page`).
         let page = include_str!("desktop_page.rs");
-        let page = &page[page.find("async fn sign_out(").unwrap()..];
-        assert!(page[..page.find("\n}\n").unwrap()].contains("sign_out_now(&app)"));
+        let page = &page[page.find("async fn sign_out<").unwrap()..];
+        assert!(page[..page.find("\n}\n").unwrap()].contains("sign_out_after_page(&app)"));
+        let after_page = body("sign_out_after_page");
+        assert!(after_page.contains("sign_out_with(app, false)"));
+        assert!(body("sign_out_now").contains("sign_out_with(app, true)"));
     }
+
+    include!("window_ipc_tests.rs");
 }

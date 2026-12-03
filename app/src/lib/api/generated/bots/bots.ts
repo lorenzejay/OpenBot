@@ -51,6 +51,7 @@ import type {
   OwnOnlyResponse,
   PauseBotHeaders,
   PinBotHeaders,
+  RemoveBotKeyHeaders,
   ReportBotDeclineHeaders,
   ResetBotHeaders,
   ResumeBotHeaders,
@@ -115,7 +116,7 @@ export const getListBotsUrl = (
 };
 
 /**
- * Return one page of the Bots the caller can see: theirs, the ones shared with them, the ones assigned to them and the ones that come with OpenBot, oldest first, and by id among Bots made at the same moment. Somebody else's private Bot is never among them, an admin's list included. hidden=true lists only the Bots the caller hid from their own list instead. scope=organization lists every Bot in the organization, people's private Bots included, for an admin's screens that decide what Bots may hold; it is refused to anybody who is not an admin of the organization. Somebody else's private Bot comes withheld there: its name and avatar, and nothing from inside it (see the Bot's withheld). A missing cursor starts at the first page and nextCursor null ends the list.
+ * Return one page of the Bots the caller can see: theirs, the ones shared with them, the ones assigned to them and the ones that come with OpenBot, oldest first, and by id among Bots made at the same moment. Somebody else's private Bot is never among them, an admin's list included. hidden=true lists only the Bots the caller hid from their own list instead. scope=organization lists every Bot in the organization, people's private Bots included, for an admin's screens that decide what Bots may hold; it is refused to anybody who is not an admin of the organization. Somebody else's private Bot comes withheld there: its name and avatar, and nothing from inside it (see the Bot's withheld). Every Bot a person owns comes with its owner there (see the Bot's owner). A missing cursor starts at the first page and nextCursor null ends the list.
  * @summary List Bots
  */
 export const listBots = async (
@@ -2122,6 +2123,148 @@ export const useRevokeBotCallbackToken = <
     getRevokeBotCallbackTokenMutationOptions(options),
     queryClient,
   );
+};
+export const getRemoveBotKeyUrl = (organizationId: string, botId: string) => {
+  return `/api/v2/organizations/${encodeURIComponent(String(organizationId))}/bots/${encodeURIComponent(String(botId))}/remove-key`;
+};
+
+/**
+ * Stop sending a key to the address a Bot runs at, and retire the key so it can't be read or used again. Its runs then reach the address with no key. Setting or replacing a key is updateBot's auth. Only whoever may manage the Bot may remove it. Removing a key that is not there changes nothing.
+ * @summary Remove a Bot's key
+ */
+export const removeBotKey = async (
+  organizationId: string,
+  botId: string,
+  headers: RemoveBotKeyHeaders,
+  options?: Parameters<typeof apiRequest>[1],
+): Promise<BotResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(
+          h as Iterable<Iterable<string>>,
+          (entry) => Array.from(entry) as [string, string],
+        ),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<
+      string | readonly string[] | undefined
+    >(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return apiRequest<BotResponse>(getRemoveBotKeyUrl(organizationId, botId), {
+    ...options,
+    method: "POST",
+    headers: { ...headers, ...getHeaders(options?.headers) },
+  });
+};
+
+export const getRemoveBotKeyMutationKey = () => ["removeBotKey"] as const;
+
+export const getRemoveBotKeyMutationOptions = <
+  TError =
+    | InvalidRequestResponse
+    | UnauthenticatedResponse
+    | BotForbiddenResponse
+    | BotNotFoundResponse
+    | IdempotencyConflictResponse
+    | TooManyRequestsResponse
+    | ServerErrorResponse
+    | UnexpectedErrorResponse,
+  TContext = unknown,
+>(options?: {
+  mutation?: UseMutationOptions<
+    Awaited<ReturnType<typeof removeBotKey>>,
+    TError,
+    RemoveBotKeyMutationVariables,
+    TContext
+  >;
+  request?: SecondParameter<typeof apiRequest>;
+}): UseMutationOptions<
+  Awaited<ReturnType<typeof removeBotKey>>,
+  TError,
+  RemoveBotKeyMutationVariables,
+  TContext
+> => {
+  const mutationKey = getRemoveBotKeyMutationKey();
+  const { mutation: mutationOptions, request: requestOptions } = options
+    ? options.mutation &&
+      "mutationKey" in options.mutation &&
+      options.mutation.mutationKey
+      ? options
+      : { ...options, mutation: { ...options.mutation, mutationKey } }
+    : { mutation: { mutationKey }, request: undefined };
+
+  const mutationFn: MutationFunction<
+    Awaited<ReturnType<typeof removeBotKey>>,
+    RemoveBotKeyMutationVariables
+  > = (props) => {
+    const { organizationId, botId, headers } = props ?? {};
+
+    return removeBotKey(organizationId, botId, headers, requestOptions);
+  };
+
+  return { mutationFn, ...mutationOptions };
+};
+
+export type RemoveBotKeyMutationResult = NonNullable<
+  Awaited<ReturnType<typeof removeBotKey>>
+>;
+
+export type RemoveBotKeyMutationError =
+  | InvalidRequestResponse
+  | UnauthenticatedResponse
+  | BotForbiddenResponse
+  | BotNotFoundResponse
+  | IdempotencyConflictResponse
+  | TooManyRequestsResponse
+  | ServerErrorResponse
+  | UnexpectedErrorResponse;
+export type RemoveBotKeyMutationVariables = {
+  organizationId: string;
+  botId: string;
+  headers: RemoveBotKeyHeaders;
+};
+
+/**
+ * @summary Remove a Bot's key
+ */
+export const useRemoveBotKey = <
+  TError =
+    | InvalidRequestResponse
+    | UnauthenticatedResponse
+    | BotForbiddenResponse
+    | BotNotFoundResponse
+    | IdempotencyConflictResponse
+    | TooManyRequestsResponse
+    | ServerErrorResponse
+    | UnexpectedErrorResponse,
+  TContext = unknown,
+>(
+  options?: {
+    mutation?: UseMutationOptions<
+      Awaited<ReturnType<typeof removeBotKey>>,
+      TError,
+      RemoveBotKeyMutationVariables,
+      TContext
+    >;
+    request?: SecondParameter<typeof apiRequest>;
+  },
+  queryClient?: QueryClient,
+): UseMutationResult<
+  Awaited<ReturnType<typeof removeBotKey>>,
+  TError,
+  RemoveBotKeyMutationVariables,
+  TContext
+> => {
+  return useMutation(getRemoveBotKeyMutationOptions(options), queryClient);
 };
 export const getReportBotDeclineUrl = (
   organizationId: string,

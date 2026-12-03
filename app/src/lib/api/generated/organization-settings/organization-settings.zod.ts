@@ -65,6 +65,18 @@ export const GetDeploymentResponse = zod
       .boolean()
       .describe("Whether a person can dictate a message."),
     voice: zod.boolean().describe("Whether a person can talk to a Bot."),
+    runStop: zod
+      .boolean()
+      .optional()
+      .describe(
+        "Whether a person can stop a Bot's run from an app with stopConversationRun. Absent from a server older than it.",
+      ),
+    mobileConnections: zod
+      .boolean()
+      .optional()
+      .describe(
+        "Whether an app's sign-in page can send the person back to OpenBot Mobile (returnTo mobile on connectApp), so the phone can connect their apps. Absent from a server older than it.",
+      ),
     durableHistory: zod
       .boolean()
       .describe("Whether conversations are kept between restarts."),
@@ -102,6 +114,30 @@ export const GetDeploymentResponse = zod
       .describe(
         "Whether this OpenBot has computers for Bots at all. False, a Bot has no computer, browser or sign-in to a website, and the computers answer 503 to every call. Not isolatedBots: an OpenBot whose Bots share one computer has computers (true) and cannot give a Bot one of its own (isolatedBots false).",
       ),
+    computerStepsByReference: zod
+      .boolean()
+      .optional()
+      .describe(
+        "Whether a computer step (runComputerStep) may be sent by reference: its run, its call and the call's arguments, without the conversation, which the server reads from what it kept of the run. Absent or false, send the whole conversation, as an OpenBot from before this answers any other body with VALIDATION_ERROR.",
+      ),
+    runPartsByReference: zod
+      .boolean()
+      .optional()
+      .describe(
+        'Whether a run sent to the chat runtime (`/api/copilotkit/agent/{botId}/run`), or a join of a conversation (`/api/copilotkit/agent/{botId}/connect`), may carry its large parts by reference: its tools, its context and its generative UI catalog (`forwardedProps.copilotkit.ui["1.0"].inlineCatalogs`), each named by the SHA-256, in hex, of its JSON. In that form `tools` is empty, the catalog is left out, and `context` is an object, not a list: `{ "openbotRunParts": { "tools": { "hash", "value"? }, "context": {...}, "catalog": {...} } }`, with each part\'s `value` while the server may not hold it yet. The server puts every part back before the run goes anywhere, so the run, and what each Bot is sent, is the run as it would have been sent whole. A request naming a part the server doesn\'t hold is answered 409 with the problem code RUN_PARTS_NEEDED (type https://open.bot/errors/run-parts-needed) and nothing runs: send it again with every part\'s value. Absent or false, send every run whole, as an OpenBot from before this refuses a run whose context is not a list (400).',
+      ),
+    runStateByReference: zod
+      .boolean()
+      .optional()
+      .describe(
+        'Whether, where `runPartsByReference` is true, a run or a join of a conversation may also send the large pieces of its `state` by reference: each one under `openbotRunParts.state`, a list of `{ "path", "hash", "value"? }` where `path` is the keys that lead to the piece from the top of `state` (none for the whole state) and `hash` is the SHA-256, in hex, of the piece\'s JSON, with `null` sent in `state` where each piece sits. Which pieces go is the shared rule in `shared/run-parts.ts` (`stateParts`). The server keeps the state every run ends on, so the pieces of a state the server\'s own runs left may be named by hash from the next run on; it puts each piece back where it sat before the run goes anywhere, so the state each Bot is sent is the state as it would have been sent whole. A piece it doesn\'t hold is refused like any part, 409 RUN_PARTS_NEEDED, and nothing runs: send the run again with every value. Absent or false, send `state` whole, as an OpenBot from before this refuses a run that names its state\'s pieces (400).',
+      ),
+    managedWindowsComputers: zod
+      .boolean()
+      .optional()
+      .describe(
+        "Whether this OpenBot keeps the Windows computers it makes for people (listWindowsComputers and the operations beside it): true even while it can't make one right now, which the list's creation says. Absent or false, those operations answer 404, so an app shows nothing about them and doesn't ask.",
+      ),
     attachmentLimits: zod
       .object({
         imageBytes: zod.int().min(1).describe("The largest image."),
@@ -119,6 +155,12 @@ export const GetDeploymentResponse = zod
       .optional()
       .describe(
         "How large a file attached to a message may be, by kind, in bytes. An upload over its kind's limit is refused. Absent, as from an older OpenBot, the limits are 8388608 for an image or a document (a PDF, or a Word, Excel or PowerPoint file) and 1048576 for any other file. The limits can rise while OpenBot runs, so a client reads them again rather than keeping them for good. What a Bot's model is shown of a large file is a separate matter: the file is kept and can be downloaded whatever the model can read of it.",
+      ),
+    attachmentsReadWhole: zod
+      .boolean()
+      .optional()
+      .describe(
+        "Whether a Bot can read the whole of an attached text file or document, page by page, past the first 120000 characters it is shown with the message. Absent or false, as from an older OpenBot, a Bot reads only those first 120000 characters.",
       ),
     api: zod
       .array(zod.string().regex(getDeploymentResponseApiItemRegExp))
@@ -194,6 +236,18 @@ export const GetDeploymentResponse = zod
       .optional()
       .describe(
         "The version of what the OpenBot Recorder and this OpenBot exchange.",
+      ),
+    desktopSignIns: zod
+      .array(zod.string())
+      .optional()
+      .describe(
+        "The model providers whose sign-in OpenBot Desktop runs on the person's computer and this OpenBot then serves model calls on (replaceAiConnection with the login oauth). OpenBot Desktop offers a provider's sign-in only where it is named here, so a Desktop newer than the OpenBot it started never signs a person in to a provider whose calls would then be refused. Empty where this OpenBot is not run by OpenBot Desktop. Absent from a release before it was published, which serves xai alone: a client then offers xai's sign-in as it did, and no other.",
+      ),
+    dataChanged: zod
+      .array(zod.string())
+      .optional()
+      .describe(
+        "The kinds of change this OpenBot sends as a hint on the conversation events socket (dataChanged in api/asyncapi.yaml), to a socket opened with the capability data-changed. A client may stop polling a list whose kind is named here and read it again on the hint instead; a list whose kind is missing is polled as before, slowly. Absent from a release before it was published: a client then takes none as sent.",
       ),
   })
   .describe("What this OpenBot offers and how people sign in to it.");
@@ -1142,4 +1196,71 @@ export const CheckSetupResponse = zod.object({
       ]),
     }),
   ),
+});
+
+/**
+ * Return whether people see who else has an artifact open (presence), and whether pages in artifacts may use the viewer's connected apps (appsInPages). Both are on by default. Every member may read them, so the viewer knows what to offer. Kept apart from the organization's other settings, whose answer the apps already released hold closed to new fields.
+ * @summary Read the organization's artifact collaboration switches
+ */
+
+export const GetArtifactCollaborationSettingParams = zod.object({
+  organizationId: zod
+    .string()
+    .min(1)
+    .describe(
+      "The organization, by its id or its slug. One the caller is not a member of answers as one that does not exist, `default` included.",
+    ),
+});
+
+export const GetArtifactCollaborationSettingResponse = zod.object({
+  presence: zod
+    .boolean()
+    .describe("Whether people see who else has an artifact open."),
+  appsInPages: zod
+    .boolean()
+    .describe(
+      "Whether pages in artifacts may use the viewer's connected apps, with the viewer's consent. The same switch as the artifact policy's connected apps (Connected apps in artifacts): changing either changes both.",
+    ),
+});
+
+/**
+ * Turn presence, or pages' use of connected apps, on or off for the organization. Turning presence off clears who has what open at once; turning apps off refuses every page's app call from then on. The change is recorded on the audit trail. Only an administrator of the organization may change them.
+ * @summary Turn artifact presence or connected apps in pages on or off
+ */
+
+export const UpdateArtifactCollaborationSettingParams = zod.object({
+  organizationId: zod
+    .string()
+    .min(1)
+    .describe(
+      "The organization, by its id or its slug. One the caller is not a member of answers as one that does not exist, `default` included.",
+    ),
+});
+
+export const updateArtifactCollaborationSettingHeaderIdempotencyKeyMax = 128;
+
+export const UpdateArtifactCollaborationSettingHeader = zod.object({
+  "Idempotency-Key": zod
+    .string()
+    .min(1)
+    .max(updateArtifactCollaborationSettingHeaderIdempotencyKeyMax)
+    .describe(
+      "Generated by the caller for each write it means to make once. Reuse the same key and the same request for 24 hours after an uncertain response; the same key with a different request is a conflict.",
+    ),
+});
+
+export const UpdateArtifactCollaborationSettingBody = zod.object({
+  presence: zod.boolean().optional(),
+  appsInPages: zod.boolean().optional(),
+});
+
+export const UpdateArtifactCollaborationSettingResponse = zod.object({
+  presence: zod
+    .boolean()
+    .describe("Whether people see who else has an artifact open."),
+  appsInPages: zod
+    .boolean()
+    .describe(
+      "Whether pages in artifacts may use the viewer's connected apps, with the viewer's consent. The same switch as the artifact policy's connected apps (Connected apps in artifacts): changing either changes both.",
+    ),
 });

@@ -34,7 +34,7 @@ describe("the scheme", () => {
   });
 });
 
-describe("the phone app's copy", () => {
+describe("OpenBot Mobile's copy", () => {
   // The web app's own tokens, as its stylesheet declares them.
   const web = (mode: "light" | "dark") => {
     const css = readFileSync(join(root, "app/src/theme.css"), "utf8");
@@ -61,7 +61,7 @@ describe("the phone app's copy", () => {
       const drawn: string = phone[mode].warning;
       expect(drawn).toBe(oklchToHex(token as string));
     }
-    expect(phone.light.warning).toBe("#bb4d00");
+    expect(phone.light.warning).toBe("#a84900");
     expect(phone.dark.warning).toBe("#ffb900");
   });
 });

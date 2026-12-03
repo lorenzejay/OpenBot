@@ -1,16 +1,18 @@
 import {
   IconBrain,
+  IconBug,
   IconBuildingBank,
   IconBulb,
   IconCloudCog,
   IconCode,
+  IconFileText,
   IconLayoutGrid,
   IconLockAccess,
   IconShieldCheck,
   IconUsers,
   IconUsersGroup,
   IconZoomQuestion,
-} from "@tabler/icons-react";
+} from "@/components/icons";
 import { useQuery } from "@tanstack/react-query";
 import type { LinkOptions } from "@tanstack/react-router";
 import type * as React from "react";
@@ -191,6 +193,13 @@ export const ADMIN_SECTIONS: readonly AdminSection[] = [
         linkOptions: { to: "/admin/permissions" },
       },
       {
+        title: "Artifacts",
+        description:
+          "Choose whether artifacts can have public links or be shared outside the organization, and how long versions are kept.",
+        icon: IconFileText,
+        linkOptions: { to: "/admin/artifacts" },
+      },
+      {
         title: "Identity providers",
         description:
           "Configure your company’s sign-in provider for each email domain, and require SSO.",
@@ -203,6 +212,14 @@ export const ADMIN_SECTIONS: readonly AdminSection[] = [
           "See which provider serves your Bots' models, and choose which models they may use.",
         icon: IconBrain,
         linkOptions: { to: "/admin/providers" },
+      },
+      {
+        /* Every report sent with Report a bug in the organization; each person sees their own. */
+        title: "Bug reports",
+        description:
+          "See the bugs people in this organization reported, and where each one stands.",
+        icon: IconBug,
+        linkOptions: { to: "/admin/bug-reports" },
       },
     ],
   },

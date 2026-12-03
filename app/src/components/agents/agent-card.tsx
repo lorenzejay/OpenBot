@@ -1,4 +1,4 @@
-import { IconArrowRight } from "@tabler/icons-react";
+import { IconArrowRight } from "@/components/icons";
 import { Link } from "@tanstack/react-router";
 import { AbstractAvatar } from "@/components/agents/abstract-avatar";
 import { Button } from "@/components/ui/button";
@@ -18,7 +18,7 @@ export function AgentCard({
        * The avatar beside the name rather than above it: a tall card left most of its height empty
        * between the two, and a row reads the name and what the Bot is for in one glance.
        */
-      <Card className="flex h-16 min-w-0 items-center gap-3 px-3 transition-colors hover:border-ring">
+      <Card className="flex h-16 min-w-0 items-center gap-3 px-3 transition-colors hover:bg-muted">
         <div aria-hidden="true" className="flex shrink-0">
           <AbstractAvatar name={agent.name} seed={agent.avatarSeed} size={32} />
         </div>

@@ -3,20 +3,9 @@ import {
   type UpdateReadiness,
   updateOffered,
 } from "@openbot/shared/desktop-updates";
-import {
-  IconBox,
-  IconCpu,
-  IconFileText,
-  IconFolder,
-  IconInfoCircle,
-  IconServer,
-  IconSparkles,
-  IconTerminal2,
-} from "@tabler/icons-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import * as React from "react";
 import { PageRows, PageSection } from "@/components/layout/page-shell";
-import { RowMark } from "@/components/layout/row-mark";
 import { describe } from "@/components/layout/update-banner";
 import { Button } from "@/components/ui/button";
 import {
@@ -85,7 +74,7 @@ export function ThisComputerSections() {
   if (!data)
     return (
       <p className="text-destructive text-sm" role="alert">
-        Could not read what OpenBot runs on this computer.
+        Couldn't read what OpenBot runs on this computer. Try again in a moment.
       </p>
     );
   const isMeasured = measured.data !== undefined;
@@ -120,9 +109,6 @@ function OpenBotSection({
     <PageSection id={COMPUTER_SECTION.thisComputer} title="App">
       <PageRows>
         <Item size="sm">
-          <RowMark>
-            <IconCpu className="size-4" />
-          </RowMark>
           <ItemContent>
             <ItemTitle>
               {status.openbotRunning ? "Running" : "Stopped"}
@@ -141,10 +127,10 @@ function OpenBotSection({
                           ? null
                           : memory !== null
                             ? `${formatBytes(memory)} in use`
-                            : "Memory could not be measured.",
+                            : "Couldn't measure memory use.",
                       // Restart is the desktop app's supervisor bringing its own processes back.
                       status.openbotRunning && !status.openbotHeld
-                        ? "Started before the desktop app last opened; Stop it and start again to restart."
+                        ? "Started before OpenBot Desktop last opened. Stop it, then start it again to restart."
                         : null,
                     ]
                       .filter(Boolean)
@@ -174,18 +160,8 @@ function OpenBotSection({
             </ItemActions>
           )}
         </Item>
-        <PartRows
-          group="bots"
-          icon={IconTerminal2}
-          parts={status.processes}
-          separatorFirst
-        />
-        <PartRows
-          group="bots"
-          icon={IconBox}
-          parts={status.containers}
-          separatorFirst
-        />
+        <PartRows group="bots" parts={status.processes} separatorFirst />
+        <PartRows group="bots" parts={status.containers} separatorFirst />
       </PageRows>
     </PageSection>
   );
@@ -212,9 +188,6 @@ function IntelligenceSection({
     >
       <PageRows>
         <Item size="sm">
-          <RowMark>
-            <IconSparkles className="size-4" />
-          </RowMark>
           <ItemContent>
             <ItemTitle>
               {running ? READINESS[readiness ?? "unknown"] : "Stopped"}
@@ -232,7 +205,7 @@ function IntelligenceSection({
                       ? null
                       : memory !== null
                         ? `${formatBytes(memory)} in use`
-                        : "Memory could not be measured."}
+                        : "Couldn't measure memory use."}
             </ItemDescription>
           </ItemContent>
           <ItemActions>
@@ -272,7 +245,6 @@ function IntelligenceSection({
         </Item>
         <PartRows
           group="back-end"
-          icon={IconBox}
           parts={status.intelligenceContainers}
           separatorFirst
         />
@@ -308,9 +280,6 @@ function MachineSection({
     >
       <PageRows>
         <Item size="sm">
-          <RowMark>
-            <IconServer className="size-4" />
-          </RowMark>
           <ItemContent>
             {/* Docker or Podman, said as setup says it. Which one is in Copy diagnostics. */}
             <ItemTitle>Software OpenBot runs on</ItemTitle>
@@ -329,9 +298,6 @@ function MachineSection({
         </Item>
         <Separator />
         <Item size="sm">
-          <RowMark>
-            <IconFolder className="size-4" />
-          </RowMark>
           <ItemContent>
             <ItemTitle>Installed in</ItemTitle>
             <ItemDescription className="line-clamp-none break-all">
@@ -360,9 +326,6 @@ export function LogsRow({ folder }: { folder: string }) {
   const open = useMutation(openLogFolderMutationOptions());
   return (
     <Item size="sm">
-      <RowMark>
-        <IconFileText className="size-4" />
-      </RowMark>
       <ItemContent>
         <ItemTitle>Logs</ItemTitle>
         <ItemDescription className="line-clamp-none">
@@ -432,9 +395,6 @@ export function VersionRow({ status }: { status: DesktopStatus }) {
   const updatesItself = offer.data?.updatesItself !== false;
   return (
     <Item size="sm">
-      <RowMark>
-        <IconInfoCircle className="size-4" />
-      </RowMark>
       <ItemContent>
         {/* The build it was made from is for support, in Copy diagnostics. */}
         <ItemTitle>Version {status.version}</ItemTitle>
@@ -521,12 +481,10 @@ function reason(error: unknown): string {
 
 /** Each container or process as a read-only row: what it is for, and its memory as the value. */
 function PartRows({
-  icon: Icon,
   parts,
   group,
   separatorFirst = false,
 }: {
-  icon: React.ComponentType<{ className?: string }>;
   parts: DesktopPart[];
   group: PartGroup;
   separatorFirst?: boolean;
@@ -535,9 +493,6 @@ function PartRows({
     <React.Fragment key={part.name}>
       {(separatorFirst || index > 0) && <Separator />}
       <Item size="sm">
-        <RowMark>
-          <Icon className="size-4" />
-        </RowMark>
         <ItemContent>
           <ItemTitle className="font-normal">
             {partLabel(part.name, group)}

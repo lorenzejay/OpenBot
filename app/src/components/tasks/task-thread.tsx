@@ -9,7 +9,7 @@ import {
   IconHandStop,
   IconPlayerStop,
   IconProgress,
-} from "@tabler/icons-react";
+} from "@/components/icons";
 import {
   QueryClientContext,
   useMutation,
@@ -315,14 +315,16 @@ export function TaskCard({
     ...taskQueryOptions(taskId ?? ""),
     enabled: Boolean(taskId),
   });
-  const state = cardState(taskId ? task.data : undefined);
+  const state = cardState(taskId ? (task.data ?? undefined) : undefined);
   const [stopError, setStopError] = useState<Failure | null>(null);
   // The card's clock, once there is a task to time: every second while it works, and every half
   // minute otherwise.
-  const now = useNow(
-    state === "working" ? 1_000 : 30_000,
-    task.data !== undefined,
-  );
+  const now = useNow(state === "working" ? 1_000 : 30_000, Boolean(task.data));
+  /*
+   * A task this OpenBot has no such task for (a conversation moved from another OpenBot names the
+   * tasks that stayed there): no card, rather than one that says Working for ever.
+   */
+  if (taskId && task.data === null) return null;
   if (refusal)
     return (
       <TaskFrame state="failed" title={title}>
@@ -350,7 +352,9 @@ export function TaskCard({
         ) : null
       }
       waiting={
-        tryingAgainAt(task.data, state, now) !== undefined ? "retry" : undefined
+        tryingAgainAt(task.data ?? undefined, state, now) !== undefined
+          ? "retry"
+          : undefined
       }
       action={
         channelId ? (
@@ -420,7 +424,7 @@ function TaskFrame({
     <div className="my-2 w-full max-w-md space-y-1.5" data-slot="task">
       <section
         aria-label={`Task: ${title}`}
-        className="w-full rounded-xl border border-border bg-card p-3 dark:border-transparent"
+        className="w-full rounded-xl border border-border bg-card p-3"
         data-slot="task-card"
         data-state={state}
         data-waiting={waiting}
@@ -477,7 +481,12 @@ export function TaskReport({
   const task = useQuery(taskQueryOptions(taskId));
   const title = task.data?.title;
   const channelId = task.data?.channelId;
-  const live = cardState(task.data);
+  const live = cardState(task.data ?? undefined);
+  /*
+   * A task this OpenBot has no such task for: the Bot's words stay, as it said them, with no task
+   * framed around them, no state that can never change, and no way into a thread that isn't here.
+   */
+  if (task.data === null) return <div className="w-full">{children}</div>;
   if (kind === "result") {
     /*
      * A result that left the task waiting on the person (an app's Request access card drawn under
@@ -587,9 +596,9 @@ export function TaskReport({
         kind === "needs"
           ? "border-warning/30 bg-warning/5"
           : stopped
-            ? "border-border bg-card dark:border-transparent"
+            ? "border-border bg-card"
             : "border-destructive/30 bg-destructive/5",
-        answered && "border-border bg-card opacity-80 dark:border-transparent",
+        answered && "border-border bg-card opacity-80",
       )}
       data-kind={kind}
       data-slot="task-report"
@@ -655,7 +664,7 @@ export function ThreadLinks({ threads }: { threads: LinkedThread[] }) {
   return (
     <ul
       aria-label="Task threads"
-      className="my-2 w-full max-w-md divide-y divide-border overflow-hidden rounded-xl border border-border bg-card dark:border-transparent"
+      className="my-2 w-full max-w-md divide-y divide-border overflow-hidden rounded-xl border border-border bg-card"
     >
       {threads.map((thread) => (
         <ThreadLink key={thread.taskId} thread={thread} />
@@ -666,6 +675,8 @@ export function ThreadLinks({ threads }: { threads: LinkedThread[] }) {
 
 function ThreadLink({ thread }: { thread: LinkedThread }) {
   const task = useQuery(taskQueryOptions(thread.taskId));
+  // A task this OpenBot has no such task for has no thread here to lead into.
+  if (task.data === null) return null;
   const state = cardState(task.data ?? { status: thread.status as TaskStatus });
   return (
     <li data-state={state}>
@@ -774,7 +785,7 @@ export function ReactionChips({ reactions }: { reactions: Reaction[] }) {
         return (
           <span
             aria-label={`${name} reacted ${reaction.emoji}`}
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-border bg-card px-2 text-sm leading-none dark:border-transparent dark:bg-muted"
+            className="inline-flex h-6 items-center gap-1 rounded-full border border-border bg-card px-2 text-sm leading-none"
             key={`${reaction.agentId}:${reaction.emoji}`}
             role="img"
             title={`${name} reacted`}

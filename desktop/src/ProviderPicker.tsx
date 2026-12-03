@@ -4,6 +4,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { EndpointMark } from "./EndpointMark";
 import { ExternalLink } from "./ExternalLink";
 import { isHttpEndpointUrl } from "./http-endpoint-url";
+import { IconEye, IconEyeOff } from "./icons";
 import { ButtonMark, Mark } from "./Mark";
 import { asProblem, InlineFailure, type Problem } from "./Problem";
 import { Sections, SetupRail } from "./Sections";
@@ -50,6 +51,7 @@ export type SavedConfiguration = {
     | "compatible-endpoint"
     | "google-oauth"
     | "xai-oauth"
+    | "cloudflare-oauth"
     | null;
   intelligenceApiKey?: boolean | null;
   modelApiKeys?: Partial<
@@ -58,7 +60,10 @@ export type SavedConfiguration = {
   /** A ChatGPT sign-in an earlier version saved, which has to be done again. */
   chatgptSignInChanged?: boolean;
   modelSessions?: Partial<
-    Record<"openai" | "anthropic" | "google" | "xai", boolean | null>
+    Record<
+      "openai" | "anthropic" | "google" | "xai" | "cloudflare",
+      boolean | null
+    >
   >;
 };
 
@@ -113,6 +118,8 @@ const endpointPresets: Record<
 /** What approving in the browser does, for each provider that signs in that way. */
 const oauthExplanation: Record<string, string> = {
   xai: "Authorize OpenBot to use models available to your xAI account.",
+  cloudflare:
+    "Choose one Cloudflare account in your browser and approve the request. Model calls go through that account's AI Gateway and are billed to its credits.",
 };
 
 /** Stop a plan's sign-in still waiting for the browser: Claude's, or ChatGPT's. */
@@ -126,6 +133,15 @@ function cancelPlanSignIn(provider: string) {
     },
   );
 }
+
+/**
+ * The model a sign-in row starts with where the provider has no endpoint preset to take it from.
+ * Cloudflare's AI Gateway names a model by who serves it (`provider/model`), and this is the one
+ * new Bots run on (shared/model-providers.json).
+ */
+const signInModels: Record<string, string> = {
+  cloudflare: "openai/gpt-5.5",
+};
 
 function endpointIdentity(baseUrl: string | undefined): string {
   if (!baseUrl) return "";
@@ -160,8 +176,9 @@ export function recordedModel(held: HeldConfiguration): ModelChoice | null {
         saved: held.saved.chatgptSignInChanged !== true,
       };
     case "xai-oauth":
+    case "cloudflare-oauth":
       return {
-        provider: "xai",
+        provider: held.saved.model.replace(/-oauth$/, ""),
         login: "oauth",
         saved: true,
         model: held.BOT_MODEL,
@@ -491,11 +508,13 @@ export function ProviderPicker({
     }
   }
 
+  // With the installation's folder, so Desktop can ask the OpenBot running there which sign-ins it
+  // serves: a sign-in it doesn't serve is not among the rows.
   useEffect(() => {
-    invoke<Provider[]>("providers")
+    invoke<Provider[]>("providers", { root: root.trim() })
       .then(setRows)
       .catch(() => undefined);
-  }, []);
+  }, [root]);
 
   // The same event the setup screen's step list is built from. Only the newest line is kept: this
   // is one sentence under a button, not a second copy of that list.
@@ -689,7 +708,7 @@ export function ProviderPicker({
     } else {
       setBaseUrl(nextPreset?.baseUrl ?? "");
       setContainerBaseUrl("");
-      setModel(nextPreset?.model ?? "");
+      setModel(nextPreset?.model ?? signInModels[r.id] ?? "");
     }
   }
 
@@ -988,14 +1007,7 @@ export function ProviderPicker({
                     )}
                   <div className="field">
                     <label htmlFor="key">{row.name} API key</label>
-                    <input
-                      id="key"
-                      type="password"
-                      value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
+                    <KeyInput id="key" value={apiKey} onChange={setApiKey} />
                   </div>
                 </>
               )}
@@ -1075,14 +1087,7 @@ export function ProviderPicker({
                         ? `${row.name} API key`
                         : "API key, if the endpoint needs one"}
                     </label>
-                    <input
-                      id="ekey"
-                      type="password"
-                      value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
+                    <KeyInput id="ekey" value={apiKey} onChange={setApiKey} />
                   </div>
                   {preset && (
                     <p className="footnote">
@@ -1097,9 +1102,9 @@ export function ProviderPicker({
               {/* Said before it happens rather than diagnosed after the Bots stop answering. */}
               {failure && <InlineFailure problem={failure} />}
 
-              {/* About a plan's own pool of use, so said only where the person signs in with one. On
-              Windows G it sat under "Anthropic API key", where it does not apply. */}
-              {row.caution && login === "plan" && (
+              {/* About what a plan or a sign-in draws on, so said only where the person signs in with
+              one. On Windows G it sat under "Anthropic API key", where it does not apply. */}
+              {row.caution && (login === "plan" || login === "oauth") && (
                 <p className="caution">
                   {row.caution.says}{" "}
                   <a
@@ -1144,6 +1149,55 @@ export function ProviderPicker({
         </div>
       </div>
     </>
+  );
+}
+
+/**
+ * An API key field: the app's `InputGroup`, an input with an inline-end addon holding a ghost
+ * `icon-xs` `InputGroupButton` that shows and hides the key. Mirrored in styles.css (`.input-group`).
+ *
+ * The key's text stops short of the button. On Windows, WebView2 drew Edge's own eye inside the
+ * bare password field, and the key's dots ran under it; that eye is hidden, so there is one eye on
+ * every platform, and it is this one.
+ */
+function KeyInput({
+  id,
+  value,
+  onChange,
+}: {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const [shown, setShown] = useState(false);
+  const Eye = shown ? IconEyeOff : IconEye;
+  return (
+    <div className="input-group" data-slot="input-group">
+      <input
+        id={id}
+        data-slot="input-group-control"
+        type={shown ? "text" : "password"}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        autoComplete="off"
+        spellCheck={false}
+      />
+      <div
+        className="input-group-addon"
+        data-slot="input-group-addon"
+        data-align="inline-end"
+      >
+        <button
+          type="button"
+          className="input-group-button"
+          data-size="icon-xs"
+          aria-label={shown ? "Hide API key" : "Show API key"}
+          onClick={() => setShown((now) => !now)}
+        >
+          <Eye aria-hidden="true" />
+        </button>
+      </div>
+    </div>
   );
 }
 
