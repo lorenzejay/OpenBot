@@ -331,7 +331,11 @@ describe.skipIf(!asked)("the personal settings cards", () => {
                 now: "Reply in British English. Keep answers short and lead with the decision.",
               },
               { label: "Skin", was: "OpenBot", now: "OpenDuet" },
-              { label: "Check-ins from all your Bots", was: "Off", now: "On" },
+              {
+                label: "Proactivity from all your Bots",
+                was: "Off",
+                now: "On",
+              },
               {
                 label: "Where updates go: Progress",
                 was: "Every way you can be reached",
@@ -521,7 +525,7 @@ describe.skipIf(!asked)("the personal settings cards", () => {
 type Pair = {
   /** Each row of the card: its label and what it says now. */
   rows: { label: string; now: string }[];
-  /** The screen's words, and its switches and choices by name. */
+  /** The screen's words and what its fields hold, and its switches and choices by name. */
   screen: string;
   switches: Record<string, boolean>;
   side: boolean;
@@ -544,7 +548,17 @@ function pairs(page: Page): Promise<Record<string, Pair>> {
             now: words(row.querySelector('[data-value="after"]')),
           }),
         ),
-        screen: words(screen),
+        // What the screen shows: its words, and what its fields hold (Setup edits text in place).
+        screen: [
+          words(screen),
+          ...[
+            ...(screen?.querySelectorAll<
+              HTMLInputElement | HTMLTextAreaElement
+            >("input, textarea") ?? []),
+          ].map((field) => field.value),
+        ]
+          .join(" ")
+          .trim(),
         switches: Object.fromEntries(
           [...(screen?.querySelectorAll('[role="switch"]') ?? [])].map(
             (control) => [
@@ -623,7 +637,9 @@ describe.skipIf(!asked)("each card beside the screen it changes", () => {
               "OpenDuet",
               "On",
             ]);
-            expect(general?.switches["Check-ins for all your Bots"]).toBe(true);
+            expect(general?.switches["Proactivity for all your Bots"]).toBe(
+              true,
+            );
 
             const notifications = drawn.notifications;
             expect(notifications?.rows).toEqual([

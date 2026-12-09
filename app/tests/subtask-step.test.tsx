@@ -1,4 +1,11 @@
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  expect,
+  setSystemTime,
+  test,
+} from "bun:test";
 import type { Message } from "@ag-ui/core";
 import {
   CopilotChatConfigurationProvider,
@@ -7,10 +14,19 @@ import {
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { subagentThreadId } from "@openbot/shared/subagent";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, within } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import type { ReactElement } from "react";
 import { ChatTranscript } from "@/components/channels/chat-transcript";
+import { forgetOpenedLines } from "@/components/channels/tool-line";
+import { SUBAGENT_POLL_MS } from "@/lib/subagents/queries";
 import { queryClient } from "@/query-client";
+import { queryClock } from "./query-clock";
 import { settleReactWork } from "./settle-react-work";
 import { answered, handedBack, type RecordedSubtask } from "./subagent.fixture";
 
@@ -24,6 +40,10 @@ import { answered, handedBack, type RecordedSubtask } from "./subagent.fixture";
 const originalFetch = globalThis.fetch;
 /** The subagent threads the history route serves, by id. */
 const served = new Map<string, unknown[]>();
+/** How long the store takes to build a thread's history, when it is slow. */
+let buildMs = 0;
+/** Every read of a subagent thread the store was asked for. */
+let threadReads = 0;
 
 beforeAll(() => {
   GlobalRegistrator.register({ url: "http://localhost/" });
@@ -34,6 +54,9 @@ beforeAll(() => {
         path,
       )?.[1];
       const messages = id ? served.get(decodeURIComponent(id)) : undefined;
+      if (messages) threadReads++;
+      if (messages && buildMs > 0)
+        await new Promise((resolve) => setTimeout(resolve, buildMs));
       return messages
         ? Response.json({ messages })
         : Response.json({ error: "not served" }, { status: 404 });
@@ -44,8 +67,12 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup();
+  // A line a test opened is remembered for the page: the next test's starts folded, as on a reload.
+  forgetOpenedLines();
   queryClient.clear();
   served.clear();
+  buildMs = 0;
+  threadReads = 0;
 });
 
 afterAll(async () => {
@@ -130,18 +157,41 @@ function open(line: HTMLElement) {
   fireEvent(details, new Event("toggle"));
 }
 
-/** The subtask's own row, opened, from inside the turn's folded work line. */
+/**
+ * The turn's folded lines opened, as a person does to see its steps, which are drawn once a line is
+ * opened. Each step's own row (in the line's list) stays as it is.
+ */
+async function openWork(view: Awaited<ReturnType<typeof draw>>) {
+  await waitFor(() => {
+    for (const fold of view.container.querySelectorAll("details:not([open])"))
+      if (fold.parentElement?.localName !== "li")
+        open(fold.querySelector("summary") as HTMLElement);
+    // A turn's steps are a list in its line; its subtasks are a list of their own (`SubtaskRows`).
+    expect(
+      view.container.querySelector(
+        '[aria-label="Tool steps"], [aria-label="Subtasks"]',
+      ),
+    ).not.toBeNull();
+  });
+}
+
+/** The subtask's own row, opened: a row of its own in the conversation, or in a folded line's list. */
 async function subtaskRow(view: Awaited<ReturnType<typeof draw>>) {
+  await openWork(view);
   const row = (await view.findByText("Subtask")).closest("li") as HTMLElement;
   open(row.querySelector("summary") as HTMLElement);
   return within(row);
 }
 
-test("a subtask is one step of the turn's work line, not a card of its own", async () => {
+test("a subtask is a row of its own that opens to its steps, not a card", async () => {
   const view = await draw(answered, { settled: true, busy: false });
-  expect(await view.findByText("Ran a subtask")).toBeTruthy();
+  // A row of its own in the conversation, with its own chevron: no card, and no line around it.
+  const subtasks = await view.findByRole("list", { name: "Subtasks" });
+  expect(within(subtasks).getByText("Subtask")).toBeTruthy();
   expect(view.container.querySelector("figure")).toBeNull();
-  // Its own line says what it was asked and how many steps it took.
+  // Opened, its own line says what it was asked and how many steps it took.
+  await openWork(view);
+  expect(view.container.querySelector("figure")).toBeNull();
   const line = within(
     view.getByText("Subtask").closest("summary") as HTMLElement,
   );
@@ -168,6 +218,7 @@ test("a subtask that answered without calling a tool says it answered directly, 
       { settled: true, busy: false },
       answered.subagent.slice(0, 1),
     );
+    await openWork(view);
     const line = within(
       (await view.findByText("Subtask")).closest("summary") as HTMLElement,
     );
@@ -177,14 +228,94 @@ test("a subtask that answered without calling a tool says it answered directly, 
   }
 });
 
+/*
+ * A subtask the Bot gave a model of its own names that model on its line, as the model picker names
+ * it, so the person sees the part they asked for on another model ran on it. One on the conversation's
+ * model says nothing more than before.
+ */
+test("a subtask given a model of its own names that model on its line", async () => {
+  const threadId = await subagentThreadId(
+    answered.parentThreadId,
+    answered.call.id,
+  );
+  const view = await draw(
+    {
+      ...answered,
+      result: JSON.stringify(
+        JSON.stringify({
+          answer: "Redesigned.",
+          threadId,
+          steps: 2,
+          model: "Claude Opus 5.5",
+        }),
+      ),
+    },
+    { settled: true, busy: false },
+  );
+  await openWork(view);
+  const line = within(
+    (await view.findByText("Subtask")).closest("summary") as HTMLElement,
+  );
+  expect(line.getByText("Claude Opus 5.5 · 2 steps")).toBeTruthy();
+});
+
+/*
+ * A part given to another of the person's Bots names that Bot on its line, while it works (from the
+ * call) and once it answered (from the result), so the person sees which Bot did it.
+ */
+test("a subtask given to another Bot names that Bot on its line, while it works and once done", async () => {
+  const threadId = await subagentThreadId(
+    answered.parentThreadId,
+    answered.call.id,
+  );
+  const call = {
+    ...answered.call,
+    args: JSON.stringify({
+      ...JSON.parse(answered.call.args),
+      bot: "Designer",
+    }),
+  };
+  const working = await draw(
+    { ...answered, call },
+    { settled: false, busy: true },
+    answered.subagent.slice(0, 2),
+  );
+  const row = await subtaskRow(working);
+  expect(
+    await row.findByText("Designer · List open tickets · 2 steps"),
+  ).toBeTruthy();
+  cleanup();
+
+  const done = await draw(
+    {
+      ...answered,
+      call,
+      result: JSON.stringify(
+        JSON.stringify({
+          answer: "Redesigned.",
+          threadId,
+          steps: 2,
+          bot: "Designer",
+        }),
+      ),
+    },
+    { settled: true, busy: false },
+  );
+  await openWork(done);
+  const line = within(
+    (await done.findByText("Subtask")).closest("summary") as HTMLElement,
+  );
+  expect(line.getByText("Designer · 2 steps")).toBeTruthy();
+});
+
 test("while it works, the line says so, and the row opens to each step as the subagent takes it", async () => {
   // Its first step only: the subagent has asked for the account and the tickets, and nothing is back.
   const view = await draw(answered, { settled: false, busy: true }, [
     ...answered.subagent.slice(0, 2),
   ]);
-  expect(await view.findByText("Working on a subtask…")).toBeTruthy();
+  // Its row says it is working, the step it is on and how many it has taken, closed.
   const row = await subtaskRow(view);
-  expect(await row.findByText("Working · 2 steps")).toBeTruthy();
+  expect(await row.findByText("List open tickets · 2 steps")).toBeTruthy();
   expect(await row.findByText("Get account")).toBeTruthy();
   expect(row.getByText("List open tickets")).toBeTruthy();
   expect(row.getAllByText("In progress")).toHaveLength(2);
@@ -203,6 +334,7 @@ test("when it is done, its row opens to the answer and the steps it took", async
 
 test("an action it handed back is said plainly, and nothing asks for an approval it cannot give", async () => {
   const view = await draw(handedBack, { settled: true, busy: false });
+  await openWork(view);
   expect(await view.findByText("Handed back")).toBeTruthy();
   expect(view.queryByText("Needs your approval")).toBeNull();
   const row = await subtaskRow(view);
@@ -216,6 +348,7 @@ test("an action it handed back is said plainly, and nothing asks for an approval
 
 test("a subtask its turn left behind says it never finished, and one the server refused says so", async () => {
   const stopped = await draw(answered, { settled: false, busy: false });
+  await openWork(stopped);
   expect(await stopped.findByText("Not completed")).toBeTruthy();
   expect(stopped.queryByText("Working")).toBeNull();
   cleanup();
@@ -229,10 +362,11 @@ test("a subtask its turn left behind says it never finished, and one the server 
     },
     { settled: true, busy: false },
   );
+  await openWork(refused);
   expect(await refused.findByText("Blocked")).toBeTruthy();
 });
 
-test("subtasks started together share one line that counts them while their turn runs", async () => {
+test("subtasks started together are one list of rows while their turn runs, each with its own chevron", async () => {
   // Two calls in one step, neither answered yet: the second row is drawn under the first.
   const first = answered;
   const second = { ...handedBack, parentThreadId: answered.parentThreadId };
@@ -266,18 +400,24 @@ test("subtasks started together share one line that counts them while their turn
       />,
     ),
   );
-  expect(await view.findByText("Working on 2 subtasks…")).toBeTruthy();
-  expect(view.getAllByText("Subtask")).toHaveLength(2);
-  expect(view.getAllByText(/^Working( · \d+ steps?)?$/)).toHaveLength(2);
+  // One list, a row each, each opening on its own: no line over them that counts them.
+  const subtasks = await view.findByRole("list", { name: "Subtasks" });
+  await waitFor(() =>
+    expect(within(subtasks).getAllByText("Subtask")).toHaveLength(2),
+  );
+  expect(
+    subtasks.querySelectorAll(":scope > li > details > summary"),
+  ).toHaveLength(2);
+  expect(view.queryByText(/Working on \d+ subtasks/)).toBeNull();
   expect(view.queryByText("Not completed")).toBeNull();
 });
 
 /*
  * FOUND ON OPENBOT CLOUD, in a phone's browser: a Bot gave each row of a table to a subtask, and for
- * minutes each line said only "Working", which reads the same as a Bot that has stopped. Its line,
- * closed, now says how many steps it has taken and what it is doing, and keeps up as it works.
+ * minutes each line said only "Working", which reads the same as a Bot that has stopped. Its row,
+ * closed, says what it was asked, the step it is on and how many it has taken, and keeps up.
  */
-test("while it works, the folded line shows the subtask under way: what it was asked, the step it is on and how many it has taken", async () => {
+test("while it works, its row shows what it was asked, the step it is on and how many it has taken", async () => {
   const threadId = await subagentThreadId(
     answered.parentThreadId,
     answered.call.id,
@@ -285,18 +425,18 @@ test("while it works, the folded line shows the subtask under way: what it was a
   const view = await draw(answered, { settled: false, busy: true }, [
     ...answered.subagent.slice(0, 2),
   ]);
-  expect(await view.findByText("Working on a subtask…")).toBeTruthy();
-  // Nothing opened: the turn's line is folded, and what is under way shows beneath it.
-  const group = view
-    .getByText("Working on a subtask…")
-    .closest("details") as HTMLDetailsElement;
-  expect(group.open).toBe(false);
-  const line = () => within(view.getByRole("list", { name: "Working now" }));
-  expect(line().getByText(/For customer account Birch Labs/)).toBeTruthy();
-  expect(await line().findByText("2 steps")).toBeTruthy();
-  expect(line().getByText("List open tickets")).toBeTruthy();
+  // Nothing opened: the row is closed, and says all of it.
+  const subtasks = await view.findByRole("list", { name: "Subtasks" });
+  const row = () =>
+    within(subtasks.querySelector(":scope > li summary") as HTMLElement);
+  expect(row().getByText(/For customer account Birch Labs/)).toBeTruthy();
+  expect(await row().findByText("List open tickets · 2 steps")).toBeTruthy();
+  expect(
+    (subtasks.querySelector(":scope > li > details") as HTMLDetailsElement)
+      .open,
+  ).toBe(false);
 
-  // The subagent takes another step: the line catches up without being opened.
+  // The subagent takes another step: the row catches up without being opened.
   served.set(threadId, [
     ...answered.subagent.slice(0, 2),
     {
@@ -313,15 +453,20 @@ test("while it works, the folded line shows the subtask under way: what it was a
     },
   ]);
   /*
-   * The line's next read. In the browser it comes every few seconds on its own; under this test's
+   * The row's next read. In the browser it comes every few seconds on its own; under this test's
    * DOM the query library loaded before the window existed and keeps no timers, so the read is asked
-   * for here, as its timer would.
+   * for here, as its timer would, once a poll's interval has gone by.
    */
+  setSystemTime(new Date(Date.now() + SUBAGENT_POLL_MS));
   await queryClient.refetchQueries({ queryKey: ["subagents"] });
-  expect(await line().findByText("3 steps")).toBeTruthy();
-  expect(line().getByText("Get account notes")).toBeTruthy();
+  setSystemTime();
+  expect(
+    await row().findByText(
+      /^(Get account notes|Getting account notes) · 3 steps$/,
+    ),
+  ).toBeTruthy();
 
-  // Done: nothing is under way, so nothing shows beneath the line.
+  // Done: it says how many steps it took, and nothing says it is working.
   view.rerender(
     wrap(
       answered.parentThreadId,
@@ -332,5 +477,144 @@ test("while it works, the folded line shows the subtask under way: what it was a
       />,
     ),
   );
-  expect(view.queryByRole("list", { name: "Working now" })).toBeNull();
+  expect(await view.findByText(/\d+ steps?$/)).toBeTruthy();
+  expect(view.queryByText(/^Working/)).toBeNull();
 }, 30_000);
+
+/** A subagent deep into its work: hundreds of steps, each a call and its answer. */
+function longThread(steps: number): unknown[] {
+  return [
+    ...answered.subagent.slice(0, 1),
+    ...Array.from({ length: steps }, (_, step) => [
+      {
+        id: `step-${step}`,
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: `call-${step}`,
+            type: "function",
+            function: {
+              name: "get_account_notes",
+              arguments: JSON.stringify({ page: step }),
+            },
+          },
+        ],
+      },
+      {
+        id: `answer-${step}`,
+        role: "tool",
+        toolCallId: `call-${step}`,
+        content: JSON.stringify({
+          notes: "A note on the account. ".repeat(40),
+        }),
+      },
+    ]).flat(),
+  ];
+}
+
+/*
+ * A LONG SUBAGENT'S STEPS SHOW, HOWEVER LONG ITS THREAD TAKES TO READ. Its row read the thread with
+ * the 1.5 s deadline a message waiting to be sent can afford, and asked again 1.5 s later. A thread
+ * the store takes three seconds to build was given up every time, so the row said nothing, and the
+ * store went on building every read nobody waited for.
+ */
+test("a working subagent with hundreds of steps, whose thread takes seconds to read, shows its steps", async () => {
+  buildMs = 3_000;
+  const view = await draw(
+    answered,
+    { settled: false, busy: true },
+    longThread(300),
+  );
+  const subtasks = await view.findByRole("list", { name: "Subtasks" });
+  expect(
+    await within(subtasks).findByText(/ · 300 steps$/, {}, { timeout: 6_000 }),
+  ).toBeTruthy();
+}, 15_000);
+
+/*
+ * ONE READ EVERY FIVE SECONDS, WHEREVER IT SHOWS. The row opened read the thread every 1.5 s, and its
+ * line in the folded turn every 5 s on a timer of its own: about fifty builds of the whole thread a
+ * minute while a person watched one subagent work.
+ */
+test("a working subagent shown opened and closed is read once every five seconds, not fifty times a minute", async () => {
+  const clock = queryClock({ moveDate: true });
+  try {
+    const view = await draw(
+      answered,
+      { settled: false, busy: true },
+      longThread(40),
+    );
+    await clock.pass(10);
+    await subtaskRow(view);
+    await clock.pass(10);
+    const from = threadReads;
+    await clock.pass(60_000);
+    expect(threadReads - from).toBeLessThanOrEqual(
+      60_000 / SUBAGENT_POLL_MS + 1,
+    );
+    expect(threadReads - from).toBeGreaterThan(0);
+  } finally {
+    clock.stop();
+  }
+}, 15_000);
+
+test("a subtask started beside a search is a row of its own while the turn runs, the search in the turn's line", async () => {
+  served.set(
+    await subagentThreadId(answered.parentThreadId, answered.call.id),
+    answered.subagent.slice(0, 2),
+  );
+  const view = render(
+    wrap(
+      answered.parentThreadId,
+      <ChatTranscript
+        busy
+        messages={[
+          {
+            id: "ask",
+            role: "user",
+            content: "Which account needs attention?",
+          },
+          {
+            id: "calls",
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              {
+                id: "search",
+                type: "function",
+                function: {
+                  name: "search_tools",
+                  arguments: JSON.stringify({ query: "accounts" }),
+                },
+              },
+              {
+                id: answered.call.id,
+                type: "function",
+                function: {
+                  name: answered.call.name,
+                  arguments: answered.call.args,
+                },
+              },
+            ],
+          },
+        ]}
+        restoring={false}
+      />,
+    ),
+  );
+  // The subtask: a row of its own, out of the turn's line, with nothing of the search in it.
+  const subtasks = await view.findByRole("list", { name: "Subtasks" });
+  expect(within(subtasks).getAllByText("Subtask")).toHaveLength(1);
+  expect(subtasks.textContent).not.toMatch(/for a tool/);
+  // The search: in the turn's one line, which says it and has no subtask in it.
+  const line = view.container.querySelector(
+    '[data-slot="worked-for"][data-running] summary',
+  );
+  expect(line?.textContent).toContain("Looking for a tool");
+  expect(
+    view.container
+      .querySelector('[data-slot="worked-for"]')
+      ?.querySelector('[aria-label="Subtasks"]'),
+  ).toBeNull();
+});

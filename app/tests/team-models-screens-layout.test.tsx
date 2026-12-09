@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect } from "bun:test";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Browser, BrowserType, Page, Request } from "playwright-core";
@@ -21,6 +21,7 @@ import {
 } from "./admin-settings-api";
 import { marksPlugin } from "./marks-plugin";
 import { still } from "./page-still";
+import { test } from "./renderer-crash";
 
 /**
  * A team's models, set by an admin and read by anybody, in a real browser.
@@ -744,7 +745,7 @@ describe.skipIf(!asked)("a team's models", () => {
           });
           const page = await open(
             world,
-            "/teams/team_sales",
+            "/settings/teams/team_sales",
             engine,
             theme,
             window,
@@ -755,9 +756,7 @@ describe.skipIf(!asked)("a team's models", () => {
               await modelsRow(page).evaluate((row) => row.tagName),
             ).not.toBe("BUTTON");
             expect(
-              await modelsRow(page)
-                .locator("svg.tabler-icon-chevron-right")
-                .count(),
+              await modelsRow(page).locator("svg.icon-chevron-right").count(),
             ).toBe(0);
             await look(page, `team-page-member-${tag}`);
           } finally {

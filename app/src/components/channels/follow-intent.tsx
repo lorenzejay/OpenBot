@@ -41,6 +41,18 @@ export type FollowEvent =
       previousTop: number;
       fromEnd: number;
       pointerDown: boolean;
+      /*
+       * The scroller held the view at the end before this scroll and let go of it in it (see
+       * `holdsEnd`). Absent where nobody looked, which reads as holding on.
+       */
+      letGoOfEnd?: boolean;
+      /*
+       * Something brought a part of the conversation into view: nothing in it was drawn again, and
+       * nothing in it was pressed, just before this scroll (see `QUIET_MS`), so the browser had no
+       * layout to correct and no pressed control to show. Absent where nobody looked, which reads
+       * as a correction.
+       */
+      shown?: boolean;
     }
   | { type: "selection"; active: boolean }
   | { type: "button" }
@@ -72,6 +84,16 @@ const DOWN_KEYS = new Set(["ArrowDown", "PageDown", "End"]);
 /** Within this many pixels of the end, a downward input has nothing left to scroll. */
 const END_PX = 8;
 
+/**
+ * How long the conversation must have been still for a scroll with no input behind it to be
+ * something showing a part of it, rather than the browser fitting the view to it. The browser pulls
+ * the view up in the frame that lays shorter rows out, and brings a pressed control into view as
+ * it is pressed, so the change or the press comes a frame or so before the scroll; a second allows
+ * for a page under load. A screen reader, find in page or a tool moves the view while nothing
+ * changes and before anything is pressed.
+ */
+export const QUIET_MS = 1_000;
+
 function movesUp(event: FollowEvent): boolean {
   switch (event.type) {
     case "wheel":
@@ -101,6 +123,32 @@ export function nextFollow(state: FollowState, event: FollowEvent): FollowStep {
 
   switch (event.type) {
     case "scroll":
+      /*
+       * A layout correction the scroller took for the person. When the conversation is laid out
+       * shorter for a moment (its rows drawn again as a replay lands) the browser pulls the view up
+       * to fit, with no input at all, and the scroller reads a view that went up as somebody
+       * scrolling up, stops holding the end and stays where it is as the rows come back below. The
+       * conversation then rests partway up its history with the scroll-to-end button showing. Only
+       * input stops following here, so the end is asked for again.
+       */
+      if (
+        state.following &&
+        event.letGoOfEnd === true &&
+        event.top < event.previousTop
+      ) {
+        /*
+         * BUT NOT A MOVE WITH NOTHING TO CORRECT. With the conversation unchanged, the browser had
+         * no layout to fit: something brought a part of it into view on purpose (a screen reader
+         * moving to it, find in page, a tool clicking an element, which scrolls it into view
+         * first). Sent back to the end, it moved out from under the click aimed at it. Found in the
+         * parity runs on staging (PX-08, PX-28): a click on "Allow once" landed one row lower, on
+         * "Allow for this conversation", because the view went back down by that row between the
+         * aim and the click. Such a move is taken as the person's, as a wheel up is.
+         */
+        if (event.shown === true)
+          return { state: PAUSED_BY_SCROLL, scrollToEnd: null };
+        return { state, scrollToEnd: "auto" };
+      }
       return state.pausedBy === "scroll" &&
         event.top > event.previousTop &&
         event.fromEnd <= RESUME_PX
@@ -199,7 +247,46 @@ export function useFollowIntent(
 
   const pointerDownRef = useRef(false);
   const previousTopRef = useRef(0);
+  const heldEndRef = useRef(true);
   const touchYRef = useRef<number | null>(null);
+  /** When the conversation was last drawn again, or pressed: see `shown` on the scroll event. */
+  const changedAtRef = useRef(Number.NEGATIVE_INFINITY);
+
+  /*
+   * What is drawn in the conversation, watched for changes. Its rows, their words and how they are
+   * laid out (a row hidden, an animation's height); not the viewport's own marks, which the
+   * scroller writes as it reads each scroll. Only a time is kept, so a reply streaming costs a
+   * store per batch of changes.
+   *
+   * Watched from whenever the viewport is there: the scroller draws it after the transcript's
+   * first commit, so it is looked for after every render, and on its scrolls.
+   */
+  const watched = useRef<{
+    viewport: HTMLElement;
+    observer: MutationObserver;
+  } | null>(null);
+  const watch = useCallback((viewport: HTMLElement | null) => {
+    if (watched.current?.viewport === viewport) return;
+    watched.current?.observer.disconnect();
+    watched.current = null;
+    if (!viewport || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver((records) => {
+      if (records.some((record) => record.target !== viewport))
+        changedAtRef.current = performance.now();
+    });
+    observer.observe(viewport, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["style", "class", "hidden"],
+    });
+    watched.current = { viewport, observer };
+  }, []);
+  useEffect(() => {
+    watch(viewportRef.current);
+  });
+  useEffect(() => () => watch(null), [watch]);
 
   useEffect(() => {
     const release = () => {
@@ -273,23 +360,43 @@ export function useFollowIntent(
        * resting on one is still not the person's.
        */
       pointerDownRef.current = event.target === event.currentTarget;
+      // Pressed: the browser may bring what was pressed into view, which is no one showing a part.
+      changedAtRef.current = performance.now();
     },
     onScroll: (event) => {
       const element = event.currentTarget;
+      watch(element);
       const top = element.scrollTop;
       const previousTop = previousTopRef.current;
       previousTopRef.current = top;
+      const heldEnd = holdsEnd(element);
+      const heldBefore = heldEndRef.current;
+      heldEndRef.current = heldEnd;
       dispatch({
         type: "scroll",
         top,
         previousTop,
         fromEnd: element.scrollHeight - top - element.clientHeight,
         pointerDown: pointerDownRef.current,
+        letGoOfEnd: heldBefore && !heldEnd,
+        shown: performance.now() - changedAtRef.current > QUIET_MS,
       });
     },
   };
 
   return { following: state.following, dispatch, request, viewportHandlers };
+}
+
+/**
+ * Whether the scroller is holding the view at the end: it marks the viewport `data-scrollable` with
+ * `end` only once it offers a way down to the end, which it does not while it follows the bottom.
+ * It writes the mark as it reads each scroll, before the viewport's own `onScroll` here runs, so a
+ * scroll's handler sees whether that scroll made it let go.
+ */
+function holdsEnd(viewport: HTMLElement): boolean {
+  return !(viewport.getAttribute("data-scrollable") ?? "")
+    .split(" ")
+    .includes("end");
 }
 
 /**

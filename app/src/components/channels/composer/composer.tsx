@@ -3,17 +3,12 @@ import {
   type AttachmentsConfig,
   useAttachments,
 } from "@copilotkit/react-core/v2";
-import {
-  IconArrowUp,
-  IconLoader2,
-  IconPlayerStopFilled,
-  IconPlus,
-} from "@tabler/icons-react";
 import { PromptArea, type PromptAreaHandle } from "prompt-area";
 import {
   isSegmentsEmpty,
   mergeAdjacentTextSegments,
   type Segment,
+  segmentsToPlainText,
   text,
 } from "prompt-area/helpers";
 import {
@@ -29,7 +24,14 @@ import {
   useState,
 } from "react";
 import { attachmentModality } from "@/components/channels/chat-messages";
+import {
+  IconArrowUp,
+  IconLoader2,
+  IconPlayerStopFilled,
+  IconPlus,
+} from "@/components/icons";
 import { IconWaveform } from "@/components/icons/waveform";
+import { TrialNote } from "@/components/plan/trial-note";
 import { useTouchTyping } from "@/hooks/use-touch-typing";
 import {
   attachmentAddress,
@@ -40,6 +42,8 @@ import {
   mediaTypeOf,
   shouldClaimPaste,
 } from "@/lib/channels/attachments";
+import { cancelUpload, wasCancelled } from "@/lib/channels/upload-progress";
+import { attachmentLimitsNow } from "@/lib/deployment/attachment-limits-now";
 import type { ComposerAttachmentLimits } from "@/lib/deployment/queries";
 import { newId } from "@/lib/new-id";
 import { stopIfNeedsCard } from "@/lib/plan/queries";
@@ -61,8 +65,13 @@ import {
   DictationSurface,
   LiveDictationNotice,
 } from "./dictation-controls";
-import { appendDictation } from "./dictation-draft";
 import {
+  type DictationPoint,
+  dictationPointIn,
+  insertDictation,
+} from "./dictation-draft";
+import {
+  AGENT_TRIGGER,
   applyCommandChips,
   type CommandOption,
   type ComposerDraft,
@@ -71,7 +80,16 @@ import {
   toDraft,
 } from "./draft";
 import { MESSAGE_BOX_FRAME } from "./frame";
+import {
+  attachesPaste,
+  isPastedText,
+  keepPastedText,
+  pastedTextFile,
+  pastesOn,
+  readPastedText,
+} from "./pasted-text";
 import { screenPickedFiles } from "./picked-files";
+import { usePlaceholderFiles } from "./placeholder-files";
 import { type RejectedFile, RejectedFiles } from "./rejected-files";
 import {
   loadHeldFiles,
@@ -86,8 +104,11 @@ import {
 import { type AgentOption, buildTriggers } from "./triggers";
 import { useDictation } from "./use-dictation";
 
-/** One shared empty list, so a box with no commands does not rebuild its triggers per render. */
+/** One shared empty list for a box with no commands. */
 const NO_COMMANDS: readonly CommandOption[] = [];
+
+/** Send was pressed while live dictation listened, it heard nothing, and the box had nothing else. */
+const NOTHING_HEARD = "No words were heard, so nothing was sent. Try again.";
 
 /**
  * The SDK's upload failure, derived rather than imported for the reason `attachments.ts` records
@@ -159,9 +180,11 @@ function stagedMimeType(attachment: Attachment): string {
 
 const MAX_HEIGHT_PX = 220;
 /**
- * Two 24px lines: the compact composer's message box opens two lines tall and grows from there.
+ * Two lines: the compact composer's message box opens two lines tall and grows from there. 22.5px
+ * lines at 15px; 24px lines at the 16px a touch screen gets (see `inputClassName`).
  */
-const COMPACT_MIN_HEIGHT_PX = 48;
+const COMPACT_MIN_HEIGHT_PX = 45;
+const COMPACT_TOUCH_MIN_HEIGHT_PX = 48;
 /**
  * One 24px line: a one-line box opens at this height. Given to PromptArea itself, whose own
  * minimum (80px) is an inline style no class can beat.
@@ -186,6 +209,13 @@ export type ComposerProps = {
   modelPicker?: ReactNode;
   /** Agents that `@` can address. Empty means the mention menu reports an empty channel. */
   agents?: readonly AgentOption[];
+  /**
+   * The Bot this box sends to, for good: its `@` chip starts the words, as one typed with `@` would,
+   * and is put back whenever something takes it out. Every message goes to it whatever an `@` in the
+   * words says, and the chip itself is no part of the message. Home's box, opened by pressing a Bot in
+   * the Bots panel.
+   */
+  lockedAgent?: AgentOption;
   /** What `/` offers: the skills of the Bot this box sends to. Empty offers nothing. */
   commands?: readonly CommandOption[];
   /**
@@ -333,6 +363,11 @@ export type ComposerProps = {
   draftKey?: string;
   /** What the empty box says. "Ask anything" unless a screen asks something else of it. */
   placeholder?: string;
+  /**
+   * What a screen reader calls the box. "Message" unless a screen asks something else of it, and
+   * then the same words the empty box shows, so hearing it and seeing it say one thing.
+   */
+  label?: string;
   /** False leaves the microphone out, for a box whose words are not a message (Routines). */
   dictates?: boolean;
   /**
@@ -400,9 +435,10 @@ const DROPPED_REASON: Record<DroppedAttachmentCause, string> = {
  * of every future caller that disables it for some other reason. So this says only what is true of
  * all of them: nothing can be sent from here, so nothing can be attached to it either.
  *
- * The filename is not repeated inside the reason — `RejectedFiles` renders `<name>: <reason>` —
- * matching `DROPPED_REASON` above rather than `picked-files.ts`, whose strings quote the name a
- * second time.
+ * The filename is not inside the reason: `RejectedFiles` renders `<name>: <reason>`, matching
+ * `DROPPED_REASON` above. The refusals from `picked-files.ts` and the server are whole sentences
+ * that start with the quoted name, and `RejectedFiles` drops that start (`refusalAfterName`), so
+ * every line names its file once.
  */
 const UNACCEPTED_DROP_REASON = {
   "cannot-send": "not attached. This conversation can no longer take messages.",
@@ -422,8 +458,20 @@ const UNREADABLE_DROP_REASON =
 const LAPSED_REASON =
   "was removed after a day without being sent. Attach it again.";
 
+/** A long paste became an attachment (`pasted-text.ts`), told to a screen reader. */
+const PASTE_ATTACHED_NOTICE =
+  "Your paste was attached as Pasted text. Press it to edit it in the message box.";
+
+/** A paste went back in the box from its tile, told to a screen reader. */
+const PASTE_IN_BOX_NOTICE = "Your paste is back in the message box.";
+
+/** A paste's tile was pressed and its words could not be read back. */
+const PASTE_UNREADABLE_REASON =
+  "couldn't be put back in the message box. Try again.";
+
 export function Composer({
   placeholder: emptyPlaceholder = "Ask anything",
+  label = "Message",
   dictates = true,
   spinsWhileSending = false,
   oneLine = false,
@@ -433,6 +481,7 @@ export function Composer({
   voiceCall,
   modelPicker,
   agents = [],
+  lockedAgent: givenLockedAgent,
   commands = NO_COMMANDS,
   onSubmit,
   onQueue,
@@ -452,6 +501,18 @@ export function Composer({
   queuedAttachmentCount = 0,
   draftKey,
 }: ComposerProps) {
+  /*
+   * THE BOT THE BOX IS LOCKED TO, KEPT THE SAME OBJECT WHILE IT SAYS THE SAME THING.
+   *
+   * Home builds it afresh on every render (`toAgentOptions(...)[0]`), and the box's words are drawn
+   * from it (`shownValue`), so each new one was a new `value` for PromptArea, which then draws the
+   * box again from that `value` after the render that brought it: the race `triggers` below
+   * describes, for the keys typed into Home's box. Kept the same, it changes only when the Bot does.
+   */
+  const lockedAgent = useKeptWhileSame(
+    givenLockedAgent,
+    givenLockedAgent ? JSON.stringify(agentKey(givenLockedAgent)) : "",
+  );
   /*
    * Where this composer keeps its unsent message, and what it had kept, read once as it mounts.
    * Words handed in by the caller (`initialValue`, `initialFiles`) are a message being put back on
@@ -490,23 +551,82 @@ export function Composer({
   /** A send has completed and the caret is owed back, as soon as the editor will take it. */
   const wantsFocus = useRef(false);
   const sendDictatedDraft = useRef(false);
-  /** The box as it is now, for live dictation to add its words to. */
+  /**
+   * The box as it is now, for live dictation to add its words to: as it shows, a locked Bot's chip
+   * included, so where the words and the caret go is measured in the text the person sees.
+   */
   const valueRef = useRef(value);
-  valueRef.current = value;
+  valueRef.current = withLocked(value, lockedAgent);
   /** The box as it was when live dictation began: each transcript replaces what came after it. */
   const liveBase = useRef<Segment[]>([]);
+  /**
+   * The box as live dictation last wrote it, kept as it is written rather than read back from
+   * `value`: Send waits for the last words, and sends these even if the render showing them has not
+   * happened yet. Typing lets dictation go, so nothing else writes the box while this is in use.
+   */
+  const liveLatest = useRef<Segment[]>([]);
+  /**
+   * WHERE DICTATED WORDS GO: where the person left the caret in the box when they pressed the
+   * microphone, with the box's text at that moment, or null for the end of the box. Claude Code
+   * inserts its transcript at the caret, and Gemini's dictation types at it; the end is where a box
+   * nobody had put a caret in takes them. Kept with the text it was measured in, so a box that has
+   * changed since takes the words at its end rather than at an offset that no longer means anything.
+   */
+  const dictationPoint = useRef<DictationPoint | null>(null);
+  /** The point live dictation writes at, fixed when it began: each transcript replaces the last. */
+  const liveAt = useRef<number | null>(null);
+  /**
+   * THE CARET IS OWED RIGHT AFTER THE LAST DICTATED WORD, as Claude Code leaves it, so the person can
+   * carry on typing or press Enter. prompt-area redraws the box whenever its value is set
+   * from outside and puts the caret back at the offset it had before, which for dictation is the
+   * start of what was just written: at 0 in an empty box, the start of the line. Kept with the value
+   * dictation wrote, and paid only while the box still holds exactly that: by the effects below,
+   * which run after prompt-area's redraw.
+   */
+  const dictationCaret = useRef<{ at: number; value: Segment[] } | null>(null);
+  const pointIn = (segments: Segment[]) =>
+    dictationPointIn(dictationPoint.current, segments);
+  /** The microphone was pressed: note where the person's caret is in the box, if it is there. */
+  const markDictationPoint = useCallback(() => {
+    const selection = promptAreaRef.current?.getSelection() ?? null;
+    dictationPoint.current = selection
+      ? { at: selection.end, text: segmentsToPlainText(valueRef.current) }
+      : null;
+  }, []);
+  /** Put the caret after the words dictation just wrote, if `shown` is still them. True if it did. */
+  const payDictationCaret = useCallback((shown: Segment[]) => {
+    const owed = dictationCaret.current;
+    if (!owed) return false;
+    dictationCaret.current = null;
+    if (owed.value !== shown) return false;
+    promptAreaRef.current?.setCursorPosition(owed.at);
+    return true;
+  }, []);
   const dictation = useDictation(
     {
       onTranscript: (transcript, intent) => {
-        setValue((current) => appendDictation(current, transcript));
+        const current = valueRef.current;
+        const next = insertDictation(current, transcript, pointIn(current));
+        valueRef.current = next.segments;
+        setValue(next.segments);
+        dictationCaret.current = { at: next.caret, value: next.segments };
         sendDictatedDraft.current = intent === "send";
         wantsFocus.current = true;
       },
       onLiveStart: () => {
         liveBase.current = valueRef.current;
+        liveLatest.current = valueRef.current;
+        liveAt.current = pointIn(valueRef.current);
       },
       onLiveText: (transcript) => {
-        setValue(appendDictation(liveBase.current, transcript));
+        const next = insertDictation(
+          liveBase.current,
+          transcript,
+          liveAt.current,
+        );
+        liveLatest.current = next.segments;
+        setValue(next.segments);
+        dictationCaret.current = { at: next.caret, value: next.segments };
       },
     },
     disabled || voiceCall?.active === true,
@@ -522,6 +642,11 @@ export function Composer({
    * pre-check adds to the same list, so the two sources of "no" read as one list of reasons.
    */
   const [rejected, setRejected] = useState<RejectedFile[]>([]);
+  /**
+   * What a screen reader is told when a paste becomes an attachment, or goes back in the box: the
+   * words it pasted are not where it would look for them otherwise.
+   */
+  const [pasteNotice, setPasteNotice] = useState("");
 
   const dismissRejections = useCallback(() => setRejected([]), []);
 
@@ -537,6 +662,26 @@ export function Composer({
    */
   const limits = attachmentLimits?.limits ?? DEFAULT_ATTACHMENT_LIMITS;
   /*
+   * THE LIMITS A PICK IS SCREENED AGAINST, AND THE SDK'S OWN `maxSize` WITH THEM: what this render
+   * was given, except while the deployment answer is still on its way (`pending`), when those are
+   * only the defaults standing in. Then a pick waits for the answer (`stageFiles`) and puts it here,
+   * and the SDK's backstop reads it here too, so a file the screen passed isn't refused by the SDK
+   * before the render that brings the answer has happened.
+   */
+  const limitsPending = useRef(false);
+  limitsPending.current = attachmentLimits?.pending === true;
+  const screeningLimits = useRef(limits);
+  if (!limitsPending.current) screeningLimits.current = limits;
+  /** The gesture waiting to be screened, which the next one waits for (`stageFiles`). */
+  const screening = useRef<Promise<void>>(Promise.resolve());
+  /** How many gestures are waiting their turn to be screened. */
+  const waitingTurns = useRef(0);
+  // Whether the Bot can read a large text file to its end: then nothing on the tile warns it is cut.
+  const readsWhole = attachmentLimits?.readsWhole === true;
+  // For the paste listener, which is installed once and reads it when a paste lands.
+  const readsWholeRef = useRef(readsWhole);
+  readsWholeRef.current = readsWhole;
+  /*
    * A ref, so the callbacks below that report a refusal keep their identity (the SDK config is
    * rebuilt from them) while still reaching the latest way to ask again.
    */
@@ -544,6 +689,8 @@ export function Composer({
   refreshLimits.current = attachmentLimits?.refresh;
 
   const recordRejection = useCallback((failure: UploadFailure) => {
+    // Stopped because the person removed it: what they asked for, so nothing to say.
+    if (wasCancelled(failure.file)) return;
     setRejected((current) => [
       ...current,
       {
@@ -641,11 +788,15 @@ export function Composer({
             uploadGroup,
             recordRejection,
             recordUpload,
-            limits,
+            () => screeningLimits.current,
             recordHeld,
           )
         : holdsFilesUntilSent
-          ? heldAttachmentsConfig(recordRejection, recordHeld, limits)
+          ? heldAttachmentsConfig(
+              recordRejection,
+              recordHeld,
+              () => screeningLimits.current,
+            )
           : undefined,
     [
       channelId,
@@ -654,7 +805,6 @@ export function Composer({
       recordRejection,
       recordUpload,
       recordHeld,
-      limits,
     ],
   );
 
@@ -701,6 +851,23 @@ export function Composer({
     handleDragLeave,
     removeAttachment,
   } = useAttachments({ config: attachmentsConfig });
+  /** The strip as it is now, for the paste listener to number a paste after those on it. */
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+
+  /*
+   * Which `File` each uploading tile is, so a file sent in parts shows how far it has got and stops
+   * when it is removed. Every file reaches `processFiles` through `processNoted`, which notes it
+   * first; see `usePlaceholderFiles`.
+   */
+  const { willProcess, fileOf } = usePlaceholderFiles(attachments);
+  const processNoted = useCallback(
+    (files: File[]) => {
+      willProcess(files);
+      return processFiles(files);
+    },
+    [willProcess, processFiles],
+  );
 
   /**
    * THERE IS A CHANNEL TO UPLOAD TO **AND** THIS CONVERSATION CAN STILL TAKE A MESSAGE.
@@ -771,8 +938,20 @@ export function Composer({
   const discardAttachment = useCallback(
     // Unconditional: the person asked for the chip to be gone, and nothing here is allowed to make
     // that wait on a round trip.
-    (id: string) => removeAttachment(id),
-    [removeAttachment],
+    (id: string) => {
+      /*
+       * A file still going up in parts stops, so it no longer holds the line every file's parts
+       * share. Its tile is the one being removed, so nothing is said about it (`recordRejection`).
+       */
+      const uploading = attachments.find(
+        (attachment) =>
+          attachment.id === id && attachment.status === "uploading",
+      );
+      const file = uploading ? fileOf(uploading) : undefined;
+      if (file) cancelUpload(file);
+      removeAttachment(id);
+    },
+    [attachments, fileOf, removeAttachment],
   );
 
   /**
@@ -916,40 +1095,88 @@ export function Composer({
       if (disabled) {
         return;
       }
-      const screened = screenPickedFiles(picked, {
-        // What is on the composer, not what the hook is holding: an attachment riding on a send
-        // in flight belongs to that message's count, not to the one being built now.
-        //
-        // WHICH IS TRUE OF A SEND THAT LANDS AND NOT OF ONE THAT FAILS, and this number cannot
-        // tell them apart at the moment it is read — the send is still out. A failure hands the
-        // riding files back onto a strip that has filled up behind them, and the draft is then
-        // over the cap however carefully this counted. `tooManyStaged` is what catches that,
-        // because it asks about the strip as it actually is rather than predicting it.
-        //
-        // PLUS WHAT IS PARKED, which is on nobody's strip and is still counted by the server —
-        // see `queuedAttachmentCount`. Without the second half the client accepts a pick the
-        // server then refuses with a 409 the person was given no chance to avoid.
-        alreadyStaged: stagedCount.current + queuedAttachmentCount,
-        limits,
-      });
-      if (screened.rejected.length > 0) {
-        setRejected((current) => [...current, ...screened.rejected]);
-        refreshLimits.current?.();
+      /*
+       * EACH GESTURE IS SCREENED IN TURN, AFTER THE ONE BEFORE IT HAS COUNTED ITS FILES.
+       *
+       * A pick made while the deployment answer is still on its way, holding a file the defaults
+       * standing in for it might refuse on size, waits for the answer, so it is screened against
+       * this OpenBot's limits (a 10MB PDF was refused at 8MB on an OpenBot that takes 100MB).
+       * Waiting would let a second gesture screen against a count that doesn't yet hold the first
+       * one's files, so a gesture that arrives while another waits queues behind it: each
+       * screens, and bumps the counts, only once the one before it has.
+       *
+       * Every other pick is screened here and now, in the event that brought it, as it always
+       * was, so its tile is drawn in that same event. Screened a moment later, the tile came a
+       * task after the pick in WebKit, and anything reading the strip straight after the pick
+       * found nothing on it.
+       */
+      const mayWait = () =>
+        limitsPending.current &&
+        picked.some(
+          (file) =>
+            file.size > Math.min(...Object.values(screeningLimits.current)),
+        );
+      /** Screen the pick against `screeningLimits`, and count what it accepts. */
+      const screenAndCount = (): File[] | undefined => {
+        const screened = screenPickedFiles(picked, {
+          // What is on the composer, not what the hook is holding: an attachment riding on a
+          // send in flight belongs to that message's count, not to the one being built now.
+          //
+          // WHICH IS TRUE OF A SEND THAT LANDS AND NOT OF ONE THAT FAILS, and this number cannot
+          // tell them apart at the moment it is read — the send is still out. A failure hands
+          // the riding files back onto a strip that has filled up behind them, and the draft is
+          // then over the cap however carefully this counted. `tooManyStaged` is what catches
+          // that, because it asks about the strip as it actually is rather than predicting it.
+          //
+          // PLUS WHAT IS PARKED, which is on nobody's strip and is still counted by the server —
+          // see `queuedAttachmentCount`. Without the second half the client accepts a pick the
+          // server then refuses with a 409 the person was given no chance to avoid.
+          alreadyStaged: stagedCount.current + queuedAttachmentCount,
+          limits: screeningLimits.current,
+        });
+        if (screened.rejected.length > 0) {
+          setRejected((current) => [...current, ...screened.rejected]);
+          refreshLimits.current?.();
+        }
+        if (screened.accepted.length === 0) {
+          return undefined;
+        }
+        // Both bumps happen as the pick is screened, so the next gesture screens against a
+        // number that already includes these.
+        stagedCount.current += screened.accepted.length;
+        staging.current += screened.accepted.length;
+        return screened.accepted;
+      };
+      let accepted: File[] | undefined;
+      if (waitingTurns.current === 0 && !mayWait()) {
+        accepted = screenAndCount();
+      } else {
+        waitingTurns.current += 1;
+        const turn = screening.current.then(async () => {
+          try {
+            if (mayWait())
+              screeningLimits.current = (await attachmentLimitsNow()).limits;
+            return screenAndCount();
+          } finally {
+            waitingTurns.current -= 1;
+          }
+        });
+        screening.current = turn.then(
+          () => undefined,
+          () => undefined,
+        );
+        accepted = await turn;
       }
-      if (screened.accepted.length === 0) {
+      if (!accepted) {
         return;
       }
-      // Both bumps happen BEFORE the await, so a second gesture in this same tick screens against
-      // a number that already includes these.
-      stagedCount.current += screened.accepted.length;
-      staging.current += screened.accepted.length;
       try {
-        await processFiles(screened.accepted.map(withMediaTypeOnly));
+        await processNoted(accepted.map(withMediaTypeOnly));
       } finally {
-        staging.current -= screened.accepted.length;
+        staging.current -= accepted.length;
       }
     },
-    [disabled, processFiles, queuedAttachmentCount, limits],
+    [disabled, processNoted, queuedAttachmentCount],
   );
 
   /** `initialFiles` has been put back once, and is not owed again for the life of this composer. */
@@ -1004,7 +1231,7 @@ export function Composer({
           stagedCount.current += restorable.length;
           staging.current += restorable.length;
           try {
-            await processFiles(restorable.map(restoringFile));
+            await processNoted(restorable.map(restoringFile));
           } finally {
             staging.current -= restorable.length;
           }
@@ -1023,7 +1250,7 @@ export function Composer({
     canAttach,
     channelId,
     holdsFilesUntilSent,
-    processFiles,
+    processNoted,
     savedKey,
     stageFiles,
   ]);
@@ -1175,13 +1402,34 @@ export function Composer({
       if (!clipboard) {
         return;
       }
+      /*
+       * A LONG PASTE IS ATTACHED, NOT TYPED: see `pasted-text.ts`. Asked first, because text wins
+       * whenever the clipboard carries any (`shouldClaimPaste`), and a long text is still text.
+       */
+      const plainText = clipboard.getData("text/plain");
+      if (
+        attachesPaste({
+          text: plainText,
+          canAttach: true,
+          alreadyStaged: stagedCount.current + queuedAttachmentCount,
+          limits: screeningLimits.current,
+          readsWhole: readsWholeRef.current,
+        })
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        const index = pastesOn(attachmentsRef.current) + 1;
+        void stageFiles([pastedTextFile(plainText, index)]);
+        setPasteNotice(PASTE_ATTACHED_NOTICE);
+        return;
+      }
       const files = Array.from(clipboard.items)
         .filter((item) => item.kind === "file")
         .map((item) => item.getAsFile())
         .filter((file): file is File => file !== null);
       const claimed = shouldClaimPaste({
         kinds: files.map((file) => classifyAttachment(file.type)),
-        plainText: clipboard.getData("text/plain"),
+        plainText,
       });
       if (!claimed) {
         return;
@@ -1192,7 +1440,58 @@ export function Composer({
     };
     document.addEventListener("paste", handlePaste, true);
     return () => document.removeEventListener("paste", handlePaste, true);
-  }, [canAttach, stageFiles]);
+  }, [canAttach, stageFiles, queuedAttachmentCount]);
+
+  /** A paste was just put back in the box, and the caret is owed after it (the effect below). */
+  const pasteCaretOwed = useRef(false);
+
+  /**
+   * PUT A PASTE BACK IN THE BOX, TO EDIT IT: ChatGPT's "Show in text field". The tile goes and its
+   * words are added after whatever the box holds, on a line of their own, with the caret after them.
+   */
+  const editPastedText = useCallback(
+    async (id: string) => {
+      const attachment = attachments.find((one) => one.id === id);
+      if (!attachment) return;
+      const words = await readPastedText(attachment).catch(() => undefined);
+      if (words === undefined) {
+        setRejected((current) => [
+          ...current,
+          {
+            id: newId(),
+            name: attachment.filename ?? "Pasted text",
+            reason: PASTE_UNREADABLE_REASON,
+          },
+        ]);
+        return;
+      }
+      discardAttachment(id);
+      setValue((current) =>
+        mergeAdjacentTextSegments(
+          isSegmentsEmpty(current)
+            ? [text(words)]
+            : [...current, text("\n"), text(words)],
+        ),
+      );
+      setPasteNotice(PASTE_IN_BOX_NOTICE);
+      pasteCaretOwed.current = true;
+    },
+    [attachments, discardAttachment],
+  );
+
+  /*
+   * The caret goes after a paste put back in the box, once the box shows it. An effect on `value`,
+   * which runs after PromptArea's own redraw of the box from it (a child's effects run first).
+   */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `value` is the trigger: the box now shows the paste.
+  useEffect(() => {
+    if (!pasteCaretOwed.current) return;
+    pasteCaretOwed.current = false;
+    const editor = promptAreaRef.current;
+    if (!editor) return;
+    editor.focus();
+    editor.setCursorToEnd();
+  }, [value]);
 
   const handleDrop = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
@@ -1353,6 +1652,18 @@ export function Composer({
     [stageFiles],
   );
 
+  /*
+   * The `File` behind each uploading tile, read for every attachment in the order the SDK added
+   * them (which is what `fileOf` matches on), so a tile sent in parts shows how far it has got.
+   */
+  const uploadingFiles = useMemo(
+    () =>
+      new Map(
+        attachments.map((attachment) => [attachment.id, fileOf(attachment)]),
+      ),
+    [attachments, fileOf],
+  );
+
   /**
    * PromptArea already draws an attachment strip, so these map onto its props rather than adding a
    * second one. An upload in flight has no preview to show — its placeholder source is an empty
@@ -1386,6 +1697,7 @@ export function Composer({
         .filter((attachment) => stagedModality(attachment) === "image")
         .map((attachment) => ({
           id: attachment.id,
+          uploadingFile: uploadingFiles.get(attachment.id),
           // Where the tile loads the picture from. While it uploads that is the browser's own
           // preview; once the server has it, the upload answers with the form a sent message
           // stores, and the file is read from the API's address for it.
@@ -1402,7 +1714,7 @@ export function Composer({
             ? { mimeType: attachment.source.mimeType }
             : {}),
         })),
-    [staged],
+    [staged, uploadingFiles],
   );
 
   /**
@@ -1424,6 +1736,9 @@ export function Composer({
           size: attachment.size,
           mimeType: stagedMimeType(attachment),
           loading: attachment.status === "uploading",
+          uploadingFile: uploadingFiles.get(attachment.id),
+          // A long paste: pressing its tile puts it back in the box to edit (`editPastedText`).
+          pasted: isPastedText(attachment),
           /*
            * Warned, never refused. The server accepts the whole file and the
            * model reads its first MAX_EXTRACTED_CHARACTERS; mayBeTruncatedForModel
@@ -1444,22 +1759,59 @@ export function Composer({
            * NOT FOR A DOCUMENT. A PDF's bytes are mostly fonts and layout, and an Office file's are
            * compressed, so its size says nothing about how many characters of text it holds, and a
            * one-page invoice would be warned about.
+           *
+           * AND NOT ON A SERVER WHOSE BOTS READ THE WHOLE FILE (`attachmentsReadWhole`). The Bot is
+           * shown the first part with the message and reads the rest page by page when it needs it,
+           * so the file is not cut and a warning saying it may be would be wrong.
            */
           mayTruncate:
+            !readsWhole &&
             attachment.status !== "uploading" &&
             attachment.size !== undefined &&
             !stagedIsDocument(attachment) &&
             mayBeTruncatedForModel(attachment.size),
         })),
-    [staged],
+    [staged, readsWhole, uploadingFiles],
   );
 
   const isBusy = pending || isSubmitting;
-  const triggers = useMemo(
-    () => buildTriggers({ agents, commands }),
-    [agents, commands],
+  /*
+   * THE TRIGGERS ARE BUILT ONCE, AND READ THE ROSTER AND THE SKILLS AS THEY ARE WHEN SOMEBODY
+   * SEARCHES.
+   *
+   * PromptArea writes `value` back into the box from an effect whose dependencies include the
+   * triggers and `onChange`, and it compares `value` with the last words it saw typed, not with the
+   * last `value`. So a new triggers array re-runs that effect with the `value` of the render that
+   * made it. Callers pass `agents` as a new array on every render (`toAgentOptions(...)` inline),
+   * and a group's box and a routine's pass `commands={[]}`, and a conversation renders again for
+   * every word of a Bot's answer as it streams in. A render that is not urgent runs its effects
+   * later. A key pressed in that gap is not in that render's `value`: the effect draws the box
+   * again with the words from before the key, and the key's own render draws the letter back with
+   * the caret in front of it. So the next letters went in front of it ("sectin … directo"), and in
+   * an empty box the whole message went before its first letter ("o with the ledger direction, but
+   * warmerG"). Triggers that do not change never re-run that effect, so only a new `value` writes
+   * the box.
+   */
+  const agentsRef = useRef(agents);
+  agentsRef.current = agents;
+  const commandsRef = useRef(commands);
+  commandsRef.current = commands;
+  const [triggers] = useState(() =>
+    buildTriggers({
+      agents: () => agentsRef.current,
+      commands: () => commandsRef.current,
+    }),
   );
-  const draft = useMemo(() => toDraft(value, staged), [staged, value]);
+  const draft = useMemo(
+    () =>
+      lockedTo(toDraft(withoutLocked(value, lockedAgent), staged), lockedAgent),
+    [lockedAgent, staged, value],
+  );
+  /** What the editor shows: the words, started by the locked Bot's chip wherever it went. */
+  const shownValue = useMemo(
+    () => withLocked(value, lockedAgent),
+    [lockedAgent, value],
+  );
 
   /**
    * MORE FILES ON THIS STRIP THAN ONE MESSAGE MAY CARRY — a state the screening is supposed to make
@@ -1492,7 +1844,7 @@ export function Composer({
       dictation.live.session.release();
       const { segments, actions } = applyCommandChips(
         enforceSingleAgent(next),
-        commands,
+        commandsRef.current,
       );
       setValue(segments);
       // Run after the commit so an action that navigates or opens a panel is not fighting the
@@ -1501,8 +1853,25 @@ export function Composer({
         action();
       }
     },
-    [commands, dictation.live.session],
+    // Not `commands`: this is PromptArea's `onChange`, and a new one re-runs the same effect the
+    // triggers above are kept still for.
+    [dictation.live.session],
   );
+
+  /**
+   * RETURN ON A TOUCH KEYBOARD STARTS A NEW LINE, AND ONLY THE SEND BUTTON SENDS.
+   *
+   * On a phone, Return sits under Backspace and is pressed for a new line as often as for anything
+   * else, so a message went half-written. On a touch keyboard `submitOnEnter` is off, so Return
+   * types a line break and Send is the one way to send. A computer keeps Enter to send and
+   * Shift+Enter for a new line.
+   *
+   * AND A SENT MESSAGE DROPS THE KEYBOARD. On a phone the keyboard covers half the screen, and the
+   * answer is what the person wants to see next, so once a message goes the box lets go of the
+   * caret, the one thing a page can do to put a phone's keyboard away. A computer keeps the caret
+   * in the box, to type the next message straight away. Asked of the same pointer as Return.
+   */
+  const touchTyping = useTouchTyping();
 
   /**
    * The single submit path for Enter, the send button, and the form.
@@ -1516,7 +1885,7 @@ export function Composer({
       // sends: the person reads what was heard first, and the next Enter sends it. Asked before
       // anything else, so an empty box still stops listening.
       if (dictation.live.session.active) {
-        dictation.live.session.stop();
+        void dictation.live.session.stop();
         return;
       }
       // `canSendDraft` rather than `isEmpty`: a screenshot with no words is a message, and an
@@ -1525,7 +1894,10 @@ export function Composer({
       // `overCap` is asked here as well as at the button, and not only there: Enter reaches this
       // function through prompt-area's own `onSubmit`, which has never looked at `canSend`. A gate
       // drawn on the button alone would refuse the press and accept the keystroke.
-      const submitted = toDraft(segments, staged);
+      const submitted = lockedTo(
+        toDraft(withoutLocked(segments, lockedAgent), staged),
+        lockedAgent,
+      );
       if (
         !canSendDraft(submitted) ||
         overCap(submitted) ||
@@ -1543,6 +1915,27 @@ export function Composer({
       if (onSendHeld) {
         onSendHeld();
         return;
+      }
+
+      // The message is going, sent or parked: on a touch keyboard the box lets go of the caret, so
+      // the keyboard drops and the answer has the screen. See `touchTyping` above.
+      if (touchTyping) {
+        promptAreaRef.current?.blur();
+        /*
+         * The selection goes too, or the box takes the caret straight back. Tapping Send moves
+         * focus but leaves the selection in the box, and when the box empties, prompt-area puts the
+         * caret back where that selection was. In Chromium a selection placed inside an editable
+         * element focuses it, and the keyboard comes back up.
+         */
+        const selection = window.getSelection();
+        if (
+          selection?.anchorNode &&
+          containerRef.current?.contains(selection.anchorNode)
+        ) {
+          selection.removeAllRanges();
+        }
+        // A caret owed from dictation, whose words this is sending, is owed no longer.
+        wantsFocus.current = false;
       }
 
       /*
@@ -1664,7 +2057,8 @@ export function Composer({
         setIsSubmitting(false);
         // Asked for here, performed in the effect below, which runs after the commit that clears
         // `isSubmitting` and so after the render the caret would otherwise be placed against.
-        wantsFocus.current = true;
+        // Not on a touch keyboard: the caret back would bring the keyboard back over the answer.
+        if (!touchTyping) wantsFocus.current = true;
       }
     },
     [
@@ -1673,12 +2067,14 @@ export function Composer({
       dictation.live.session,
       dismissRejections,
       isBusy,
+      lockedAgent,
       onQueue,
       onSendHeld,
       onSubmit,
       releaseStagedRows,
       removeAttachment,
       staged,
+      touchTyping,
     ],
   );
 
@@ -1689,6 +2085,39 @@ export function Composer({
     sendDictatedDraft.current = false;
     void submitDraft(value);
   }, [value, submitDraft]);
+
+  /**
+   * SEND WHILE LIVE DICTATION LISTENS STOPS IT AND SENDS, IN ONE PRESS.
+   *
+   * Enter only stops (see `submitDraft`), so the person can read what was heard first. The Send
+   * button is the other choice: it stops listening, waits for the recognizer's last words, then sends
+   * through `submitDraft` like any other send, with every one of its checks. "waiting" while the last
+   * words are on their way, "heard" once they are in. A failure sends nothing, and the notice above
+   * the box says why; so does a stop that heard nothing, with nothing else to send.
+   */
+  const [dictatedSend, setDictatedSend] = useState<"waiting" | "heard" | null>(
+    null,
+  );
+  const sendWhileDictating = () => {
+    if (dictatedSend) return;
+    // Still asking the system for permission: nothing has been heard, and the box is what goes.
+    if (dictation.live.state.phase === "preparing")
+      liveLatest.current = valueRef.current;
+    setDictatedSend("waiting");
+    void dictation.live.session
+      .stop()
+      .then((heard) => setDictatedSend(heard ? "heard" : null));
+  };
+  useEffect(() => {
+    if (dictatedSend !== "heard") return;
+    setDictatedSend(null);
+    const segments = liveLatest.current;
+    if (!canSendDraft(toDraft(segments, staged))) {
+      dictation.live.session.report(NOTHING_HEARD);
+      return;
+    }
+    void submitDraft(segments);
+  }, [dictatedSend, dictation.live.session, staged, submitDraft]);
 
   const wasDictating = useRef(false);
   /**
@@ -1706,6 +2135,12 @@ export function Composer({
   useEffect(() => {
     if (wasDictating.current && !dictation.busy) wantsFocus.current = true;
     wasDictating.current = dictation.busy;
+    // Dictation that ended by sending its words, on a touch keyboard: the send let go of the caret
+    // to drop the keyboard, and taking it back here would raise it again over the answer.
+    if (touchTyping && submitInFlight.current) {
+      wantsFocus.current = false;
+      return;
+    }
     if (disabled || isBusy || dictation.busy) {
       return;
     }
@@ -1715,23 +2150,49 @@ export function Composer({
     }
     wantsFocus.current = false;
     claimedAutoFocus.current = true;
-    promptAreaRef.current?.focus();
-  }, [autoFocus, disabled, isBusy, dictation.busy]);
-
-  const handleFormSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    void submitDraft(value);
-  };
+    const editor = promptAreaRef.current;
+    if (!editor) return;
+    /*
+     * Focus alone puts the caret at the START of an editable element that has no selection in it, and
+     * a recording's words, or a draft kept from before, then had the caret in front of them. The
+     * caret goes after the words dictation just wrote, or else stays where the person left it in the
+     * box, or else goes to the end.
+     */
+    const placed = editor.getSelection() !== null;
+    editor.focus();
+    if (!payDictationCaret(valueRef.current) && !placed)
+      editor.setCursorToEnd();
+  }, [
+    autoFocus,
+    disabled,
+    isBusy,
+    dictation.busy,
+    touchTyping,
+    payDictationCaret,
+  ]);
 
   /**
-   * RETURN ON A TOUCH KEYBOARD STARTS A NEW LINE, AND ONLY THE SEND BUTTON SENDS.
-   *
-   * On a phone, Return sits under Backspace and is pressed for a new line as often as for anything
-   * else, so a message went half-written. On a touch keyboard `submitOnEnter` is off, so Return
-   * types a line break and Send is the one way to send. A computer keeps Enter to send and
-   * Shift+Enter for a new line.
+   * Live dictation's words land while the box has the caret: each one leaves it after the last word.
+   * A box the person has left keeps its words and does not take the caret back.
    */
-  const touchTyping = useTouchTyping();
+  useEffect(() => {
+    const active = document.activeElement;
+    const focused =
+      active instanceof HTMLElement &&
+      active.isContentEditable &&
+      containerRef.current?.contains(active) === true;
+    if (focused && !dictation.busy) payDictationCaret(value);
+  }, [value, dictation.busy, payDictationCaret]);
+
+  /** The Send button: the one way into the form's submit. Enter goes to `submitDraft` directly. */
+  const handleFormSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (dictation.live.session.active) {
+      sendWhileDictating();
+      return;
+    }
+    void submitDraft(value);
+  };
 
   /**
    * Runs before prompt-area's own keys, which skip any key this prevents.
@@ -1773,16 +2234,24 @@ export function Composer({
   const sendable = canSendDraft(draft) && !tooManyStaged;
   /** Something to send, mid-turn, with a queue to put it in. */
   const parking = canQueue && sendable;
+  /*
+   * Live dictation does not turn Send off: the words are in the box as they are heard, and Send stops
+   * listening and sends them (`sendWhileDictating`). A recording does, because the box is hidden and
+   * its own controls have their own send.
+   */
   const canSend =
-    !disabled &&
-    !dictation.busy &&
-    !dictation.live.active &&
-    sendable &&
-    (!isBusy || canQueue);
-  /** Live dictation began from the microphone: the caret goes to the end of the box, where Enter stops it. */
+    !disabled && !dictation.busy && sendable && (!isBusy || canQueue);
+  /**
+   * Live dictation began from the microphone: the caret goes to the box, where Enter stops it, at the
+   * point the words will be written (where the person left it, or the end).
+   */
   const focusForDictation = useCallback(() => {
-    promptAreaRef.current?.focus();
-    promptAreaRef.current?.setCursorToEnd();
+    const editor = promptAreaRef.current;
+    if (!editor) return;
+    editor.focus();
+    const at = dictationPointIn(dictationPoint.current, valueRef.current);
+    if (at === null) editor.setCursorToEnd();
+    else editor.setCursorPosition(at);
   }, []);
   const placeholder =
     dictation.live.state.phase === "listening"
@@ -1944,16 +2413,30 @@ export function Composer({
    * something refusable — and interrupting a screen reader mid-sentence to describe a button's
    * state is not what an alert is for.
    */
+  /**
+   * Where a screen reader hears what happened to a long paste: in a box that takes files, the only
+   * kind a paste becomes an attachment in. There before anything is said in it, so it is heard.
+   */
+  const pasteStatus = canAttach ? (
+    <p className="sr-only" role="status">
+      {pasteNotice}
+    </p>
+  ) : null;
+
   const tooManyStagedNotice = tooManyStaged ? (
     <p className="pb-2 text-sm text-muted-foreground" role="status">
       {tooManyStagedReason(draft.attachments.length)}
     </p>
   ) : null;
 
-  // Match the transcript. At fractional zoom, WebKit can report a pixel of horizontal overflow
+  // The transcript's 15px at a computer. On a touch screen 16px: iPhone Safari zooms the page into
+  // a field set any smaller. At fractional zoom, WebKit can report a pixel of horizontal overflow
   // even when the text wraps. Keep PromptArea's vertical scrolling for long drafts.
   const inputClassName = cn(
-    "w-full border-0 bg-transparent p-0 text-(length:--text-conversation)/(--text-conversation--line-height) shadow-none [&_.prompt-area-editor]:overflow-x-hidden",
+    "w-full border-0 bg-transparent p-0 shadow-none [&_.prompt-area-editor]:overflow-x-hidden",
+    touchTyping
+      ? "text-(length:--text-composer-touch)/(--text-composer-touch--line-height)"
+      : "text-(length:--text-conversation)/(--text-conversation--line-height)",
     editorClassName,
   );
 
@@ -1996,9 +2479,11 @@ export function Composer({
         >
           <DictationSurface dictation={dictation} canSend={canSendRecording}>
             {filePicker}
+            {pasteStatus}
             <AttachmentStrip
               files={files}
               images={images}
+              onEdit={editPastedText}
               onRemove={discardAttachment}
             />
             {/*
@@ -2008,11 +2493,15 @@ export function Composer({
              */}
             <div className="min-w-0" data-slot="composer-input">
               <PromptArea
-                aria-label="Message"
+                aria-label={label}
                 className={inputClassName}
                 disabled={disabled}
                 maxHeight={COMPACT_MAX_HEIGHT_PX}
-                minHeight={COMPACT_MIN_HEIGHT_PX}
+                minHeight={
+                  touchTyping
+                    ? COMPACT_TOUCH_MIN_HEIGHT_PX
+                    : COMPACT_MIN_HEIGHT_PX
+                }
                 onChange={handleChange}
                 onImagePaste={canAttach ? stagePastedImage : undefined}
                 onKeyDown={handleEditorKeyDown}
@@ -2021,7 +2510,7 @@ export function Composer({
                 ref={promptAreaRef}
                 submitOnEnter={!touchTyping}
                 triggers={triggers}
-                value={value}
+                value={shownValue}
               />
             </div>
             <div className="mt-2 flex items-center justify-between gap-2">
@@ -2050,6 +2539,7 @@ export function Composer({
                   <DictationButton
                     dictation={dictation}
                     disabled={disabled || voiceCall?.active === true}
+                    onPress={markDictationPoint}
                     onStarted={focusForDictation}
                   />
                 ) : null}
@@ -2058,6 +2548,8 @@ export function Composer({
             </div>
           </DictationSurface>
         </form>
+        {/* Under the box once most of the free trial is used: components/plan/trial-note.tsx. */}
+        <TrialNote />
       </div>
     );
   }
@@ -2094,6 +2586,7 @@ export function Composer({
           className="p-3"
         >
           {filePicker}
+          {pasteStatus}
 
           {/* One row for a one-line box: the words grow to the left of the controls. Otherwise
               this wrapper draws nothing, and the controls sit in their own row under the words. */}
@@ -2102,11 +2595,12 @@ export function Composer({
               <AttachmentStrip
                 files={files}
                 images={images}
+                onEdit={editPastedText}
                 onRemove={discardAttachment}
               />
               <div data-slot="composer-input">
                 <PromptArea
-                  aria-label="Message"
+                  aria-label={label}
                   autoGrow
                   className={inputClassName}
                   disabled={disabled}
@@ -2120,7 +2614,7 @@ export function Composer({
                   ref={promptAreaRef}
                   submitOnEnter={!touchTyping}
                   triggers={triggers}
-                  value={value}
+                  value={shownValue}
                 />
               </div>
             </div>
@@ -2148,6 +2642,7 @@ export function Composer({
                   <DictationButton
                     dictation={dictation}
                     disabled={disabled || voiceCall?.active === true}
+                    onPress={markDictationPoint}
                     onStarted={focusForDictation}
                   />
                 ) : null}
@@ -2157,6 +2652,7 @@ export function Composer({
           </div>
         </DictationSurface>
       </form>
+      <TrialNote />
       {/* The notice's invisible copy, below the box: see above. Hidden from everyone and inert. */}
       <div
         aria-hidden="true"
@@ -2168,6 +2664,65 @@ export function Composer({
       </div>
     </div>
   );
+}
+
+/** The locked Bot's chip, as `@` would have made it. */
+function lockedChip(agent: AgentOption): Segment {
+  return {
+    type: "chip",
+    trigger: AGENT_TRIGGER,
+    value: agent.id,
+    displayText: agent.name,
+  };
+}
+
+/** Whether `segment` is the chip of the Bot the box is locked to. */
+function isLockedChip(segment: Segment | undefined, agent: AgentOption) {
+  return (
+    segment?.type === "chip" &&
+    segment.trigger === AGENT_TRIGGER &&
+    segment.value === agent.id
+  );
+}
+
+/** What a Bot shows in the box: its chip and its line in the `@` menu. */
+function agentKey(agent: AgentOption) {
+  return [agent.id, agent.name, agent.description ?? null, agent.avatarSeed];
+}
+
+/** `value`, or the one kept before it while `key` is the same: a new object only once it says something new. */
+function useKeptWhileSame<T>(value: T, key: string): T {
+  const kept = useRef({ key, value });
+  if (kept.current.key !== key) kept.current = { key, value };
+  return kept.current.value;
+}
+
+/**
+ * The words started by the locked Bot's chip: put back first wherever it went, a Backspace past the
+ * start included, with a space after it for the words to follow.
+ */
+function withLocked(segments: Segment[], agent: AgentOption | undefined) {
+  if (!agent) return segments;
+  if (isLockedChip(segments[0], agent)) return segments;
+  const rest = segments.filter((segment) => !isLockedChip(segment, agent));
+  const first = rest[0];
+  const spaced = first?.type === "text" && /^\s/.test(first.text);
+  return [lockedChip(agent), ...(spaced ? [] : [text(" ")]), ...rest];
+}
+
+/** The words without the locked Bot's chip: the box's, not the message's. */
+function withoutLocked(segments: Segment[], agent: AgentOption | undefined) {
+  return agent
+    ? segments.filter((segment) => !isLockedChip(segment, agent))
+    : segments;
+}
+
+/** A draft sent to `agent` whatever its words address, where the box is locked to one Bot. */
+function lockedTo(
+  draft: ComposerDraft,
+  agent: AgentOption | undefined,
+): ComposerDraft {
+  return agent ? { ...draft, agentId: agent.id } : draft;
 }
 
 /**
@@ -2193,8 +2748,11 @@ function withMediaTypeOnly(file: File): File {
   if (mediaType === file.type) {
     return file;
   }
-  return new File([file], file.name, {
-    lastModified: file.lastModified,
-    type: mediaType,
-  });
+  return keepPastedText(
+    file,
+    new File([file], file.name, {
+      lastModified: file.lastModified,
+      type: mediaType,
+    }),
+  );
 }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   answersTheModel,
+  approvalPhrase,
   approvalWords,
   readToolName,
 } from "@openbot/shared/tool-name";
@@ -18,6 +19,16 @@ describe("naming a tool call", () => {
       expect(readToolName(name, true)).toEqual({ label: "Looking for a tool" });
       expect(answersTheModel(name)).toBe(true);
     }
+  });
+
+  test("a connected Bot's call of a tool it found is put in words, when it is drawn at all", () => {
+    expect(readToolName("call_found_tool")).toEqual({
+      label: "Used a tool it found",
+    });
+    expect(readToolName("call_found_tool", true)).toEqual({
+      label: "Using a tool it found",
+    });
+    expect(answersTheModel("call_found_tool")).toBe(true);
   });
 
   test("a research call says what it did and not which provider did it", () => {
@@ -260,6 +271,13 @@ describe("this deployment's own tools", () => {
     });
   });
 
+  test("generate_image says it is making an image, then that it made one", () => {
+    expect(readToolName("generate_image", true)).toEqual({
+      label: "Making an image",
+    });
+    expect(readToolName("generate_image")).toEqual({ label: "Made an image" });
+  });
+
   test("any other bare name reads in words, never as its identifier", () => {
     expect(readToolName("run_command", true)).toEqual({ label: "Run command" });
   });
@@ -302,9 +320,16 @@ describe("naming what an approval asks to do", () => {
     expect(
       approvalWords({ toolRef: "computer_click", scope: "example.com" }),
     ).toEqual({ action: "click", place: "example.com" });
+    /*
+     * A command or a file on the Bot's own computer is on its computer, never "on workspace", which
+     * read as a folder on the person's own computer (dogfooding, 8 Dec 2026).
+     */
     expect(
       approvalWords({ toolRef: "computer_write_file", scope: "workspace" }),
-    ).toEqual({ action: "save a file", place: "workspace" });
+    ).toEqual({ action: "save a file", place: "its computer" });
+    expect(
+      approvalPhrase({ toolRef: "computer_run_command", scope: "workspace" }),
+    ).toBe("run a command on its computer");
     expect(
       approvalWords({ toolRef: "host/run_command", scope: "grant-1" }),
     ).toEqual({ action: "run a command", place: "grant-1" });

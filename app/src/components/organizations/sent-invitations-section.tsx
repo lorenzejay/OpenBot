@@ -1,6 +1,6 @@
-import { IconMail, IconMailPlus, IconSearch } from "@tabler/icons-react";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { Fragment, useEffect, useId, useState } from "react";
+import { IconMail, IconMailPlus, IconSearch } from "@/components/icons";
 import {
   PageEmpty,
   PageRows,
@@ -29,7 +29,6 @@ import {
   ItemActions,
   ItemContent,
   ItemDescription,
-  ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
 import {
@@ -45,6 +44,7 @@ import type {
   OrganizationInvitationResponse,
 } from "@/lib/api/generated/model";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
+import { failureSaid } from "@/lib/load-failure";
 import {
   cancelSentInvitationMutationOptions,
   inviteToOrganizationMutationOptions,
@@ -67,9 +67,9 @@ import {
   sentInvitationLine,
 } from "@/lib/organizations/words";
 import { SEARCH_MAX } from "@/lib/people/queries";
+import { usePublicAppAddress } from "@/lib/public-address";
 import { cn } from "@/lib/utils";
 import { queryClient } from "@/query-client";
-import { failureSaid } from "@/lib/load-failure";
 
 /** The API's cap on an address, so the field stops where the server does. */
 const MAX_EMAIL_LENGTH = 320;
@@ -185,7 +185,7 @@ export function SentInvitationsSection({
         </p>
       ) : rows.length === 0 && query ? (
         <PageEmpty icon={IconSearch} title="No matches">
-          {`No invitation matches "${query}".`}
+          {`No invitation matches "${query}". Clear the search to see them all.`}
         </PageEmpty>
       ) : rows.length === 0 ? (
         <PageEmpty icon={IconMail} title="No invitations">
@@ -246,16 +246,15 @@ function SentInvitationRow({
 }) {
   const cancel = useMutation(cancelSentInvitationMutationOptions(queryClient));
   const [copyFailed, setCopyFailed] = useState(false);
-  const link = invitationLink(invitation.id);
+  const link = invitationLink(invitation.id, usePublicAppAddress());
   return (
     <>
       <Item size="sm">
-        <ItemMedia variant="icon">
-          <IconMail />
-        </ItemMedia>
         <ItemContent className="min-w-0">
-          <ItemTitle>
-            <span className="truncate">{invitation.email}</span>
+          <ItemTitle className="line-clamp-none">
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              {invitation.email}
+            </span>
           </ItemTitle>
           <ItemDescription>{sentInvitationLine(invitation)}</ItemDescription>
         </ItemContent>
@@ -486,7 +485,7 @@ function InvitationSent({
 }) {
   const [copyFailed, setCopyFailed] = useState(false);
   const { email, id } = sent.invitation;
-  const link = invitationLink(id);
+  const link = invitationLink(id, usePublicAppAddress());
   return (
     <>
       <DialogHeader>

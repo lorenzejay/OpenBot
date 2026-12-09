@@ -1,18 +1,13 @@
-import {
-  IconChevronRight,
-  IconClock,
-  IconPlayerPause,
-} from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment } from "react";
+import { IconChevronRight, IconClock } from "@/components/icons";
 import { LoadingRows } from "@/components/layout/loading-rows";
 import {
   PageEmpty,
   PageRows,
   PageSection,
 } from "@/components/layout/page-shell";
-import { goalStatusOf } from "@/components/responsibilities/goal-page";
 import { KIND_LABEL } from "@/components/responsibilities/triggers";
 import { useGoalTriggers } from "@/components/responsibilities/use-goal-reads";
 import {
@@ -24,7 +19,6 @@ import {
   ItemActions,
   ItemContent,
   ItemDescription,
-  ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
@@ -90,10 +84,7 @@ function RoutineItem({
       }
       size="sm"
     >
-      <ItemMedia variant="icon">
-        {routine.enabled ? <IconClock /> : <IconPlayerPause />}
-      </ItemMedia>
-      <ItemContent className={routine.enabled ? "" : "opacity-60"}>
+      <ItemContent>
         {/* The clamp is on the words: on the title itself it undid the gap before the kind label. */}
         <ItemTitle>
           <span className="line-clamp-2">{routine.title ?? does}</span>
@@ -160,7 +151,6 @@ function GoalItem({
       goalCanEnd(goal, routines, undefined) &&
       !goal.endsWhenMet);
   const triggers = useGoalTriggers(goal.id, { enabled: triggersDecide });
-  const Icon = goalStatusOf(goal.status).icon;
   const starts =
     goal.status === "active"
       ? goalStarts(
@@ -194,10 +184,7 @@ function GoalItem({
       }
       size="sm"
     >
-      <ItemMedia variant="icon">
-        <Icon />
-      </ItemMedia>
-      <ItemContent className={goal.status === "active" ? "" : "opacity-60"}>
+      <ItemContent>
         <ItemTitle>
           {goal.title}
           <span className="font-normal text-muted-foreground text-xs">
@@ -272,7 +259,7 @@ export function RoutinesList({
   const failed = [
     routines.error ? "routines" : null,
     goals.error ? "goals" : null,
-    checkIns.error ? "check-ins" : null,
+    checkIns.error ? "proactive checks" : null,
   ].filter((name): name is string => name !== null);
 
   return (
@@ -334,7 +321,7 @@ export function RoutinesList({
                   agentId={agentId}
                   blocked={blocked}
                   botName={bots.get(row.agentId)?.name ?? "A Bot"}
-                  label="Check-in"
+                  label="Proactive"
                   setting={row.checkIn}
                   showBot={showBot}
                 />

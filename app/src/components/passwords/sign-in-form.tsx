@@ -1,12 +1,12 @@
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import { useId, useState } from "react";
 import {
   IconKey,
   IconLock,
   IconPointer,
   IconShieldCheck,
-} from "@tabler/icons-react";
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { useId, useState } from "react";
+} from "@/components/icons";
 import { PageRows, PageSection } from "@/components/layout/page-shell";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -16,10 +16,13 @@ import {
   ItemActions,
   ItemContent,
   ItemDescription,
-  ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
+import {
+  computerPanelOnScreen,
+  showComputerView,
+} from "@/lib/computers/panel-view";
 import {
   fillFromOnePasswordMutationOptions,
   onePasswordAvailableQueryOptions,
@@ -58,10 +61,13 @@ import { queryClient } from "@/query-client";
 export function SignInForm({
   requestId,
   inDialog = false,
+  onOpenBrowser,
 }: {
   requestId: string;
   /** Drawn in the chat's sign-in dialog rather than on the page of its own. */
   inDialog?: boolean;
+  /** The Bot's browser was opened beside the conversation: the dialog steps out of its way. */
+  onOpenBrowser?: () => void;
 }) {
   const request = useQuery({
     ...signInRequestQueryOptions(requestId),
@@ -209,13 +215,29 @@ export function SignInForm({
       </PageSection>
     );
 
-  if (data.status === "taken_over")
+  if (data.status === "taken_over") {
+    /*
+     * THE BOT'S BROWSER OPENS WHERE THE PERSON IS. In a conversation, the Computer panel beside it
+     * opens on the Bot's screen, where they take control; the conversation stays. It used to be a
+     * link to the Bot's own page, which left the conversation mid-sign-in (and, on 1.2.13, crashed
+     * on the way: #3168). Only a sign-in on its own page, with no panel, goes to the Bot's page.
+     */
+    const panel = computerPanelOnScreen(data.botId);
+    /*
+     * Why it was handed to the person, when the computer said ("<site> signs you in with Google"),
+     * and a refusal of an answer here only when it says something else: the sign-in form's own
+     * refusal is that same sentence, and was shown twice.
+     */
+    const refused = failure ? failureSaid(failure) : null;
     return (
       <PageSection
         className={section}
         title="Sign in by hand"
         description="Open the Bot's browser and sign in yourself. Then choose I've signed in and the Bot carries on."
       >
+        {data.outcome ? (
+          <p className="mt-2 text-muted-foreground text-sm">{data.outcome}</p>
+        ) : null}
         <div className="mt-4 flex flex-wrap justify-end gap-2">
           <Button
             size="sm"
@@ -228,15 +250,28 @@ export function SignInForm({
           >
             Cancel
           </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            render={
-              <Link to="/bot" search={{ agent: data.botId, watch: true }} />
-            }
-          >
-            Open the Bot's browser
-          </Button>
+          {panel ? (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                showComputerView(data.botId, "screen");
+                onOpenBrowser?.();
+              }}
+            >
+              Open the Bot's browser
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              render={
+                <Link to="/bot" search={{ agent: data.botId, watch: true }} />
+              }
+            >
+              Open the Bot's browser
+            </Button>
+          )}
           <Button
             size="sm"
             disabled={busy}
@@ -248,17 +283,22 @@ export function SignInForm({
             {finish.isPending ? "Finishing…" : "I've signed in"}
           </Button>
         </div>
-        {failure ? (
+        {refused && refused !== data.outcome ? (
           <p className="mt-2 text-destructive text-sm" role="alert">
-            {failureSaid(failure)}
+            {refused}
           </p>
         ) : null}
       </PageSection>
     );
+  }
 
   return (
     <>
-      {data.outcome ? (
+      {/*
+       * Said once: a refusal just answered, shown under the form, is usually the same words the
+       * server then keeps as the outcome. A different one is shown beside it.
+       */}
+      {data.outcome && (!failure || failureSaid(failure) !== data.outcome) ? (
         <p className="text-destructive text-sm" role="alert">
           {data.outcome}
         </p>
@@ -274,9 +314,6 @@ export function SignInForm({
               <div key={login.id}>
                 {index > 0 ? <Separator /> : null}
                 <Item size="sm">
-                  <ItemMedia variant="icon">
-                    <IconKey />
-                  </ItemMedia>
                   <ItemContent>
                     <ItemTitle>{login.username}</ItemTitle>
                     <ItemDescription>{data.origin}</ItemDescription>

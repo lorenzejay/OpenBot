@@ -6,6 +6,7 @@ import type { HttpResponseResolver, RequestHandlerOptions } from "msw";
 
 import type {
   AppsSetting,
+  ArtifactCollaborationSetting,
   ComputerActionPage,
   Deployment,
   InactiveComputersStopped,
@@ -13,6 +14,7 @@ import type {
   OrganizationSettings,
   SetupChecklist,
   UpdateAppsSettingRequest,
+  UpdateArtifactCollaborationSettingRequest,
   UpdateOrganizationSettingsRequest,
   UpdateWindowsAllowlistRequest,
   WindowsAllowlist,
@@ -25,6 +27,7 @@ export const getGetDeploymentResponseMock = (): Deployment => ({
   selfHostBanner: false,
   transcription: true,
   voice: false,
+  bugReports: true,
   durableHistory: true,
   authProviders: ["google", "microsoft"],
   ssoConfigured: true,
@@ -32,15 +35,25 @@ export const getGetDeploymentResponseMock = (): Deployment => ({
   builtInBots: true,
   isolatedBots: false,
   botComputers: true,
+  computerStepsByReference: true,
+  runPartsByReference: true,
+  runStateByReference: true,
+  runHistoryByReference: true,
+  managedWindowsComputers: false,
   attachmentLimits: {
     imageBytes: 104857600,
     documentBytes: 104857600,
     fileBytes: 104857600,
   },
+  attachmentUploadsInParts: true,
+  attachmentsReadWhole: true,
+  attachmentsSentWithMessage: true,
   api: ["v2"],
   minimumClients: { desktop: "1.2.0" },
   launcherApi: 1,
   extensionApi: 1,
+  desktopSignIns: [],
+  artifactsUrl: "https://artifacts.example.com",
 });
 
 export const getGetOrganizationSettingsResponseMock =
@@ -230,6 +243,12 @@ export const getCheckSetupResponseMock = (): SetupChecklist => ({
     },
   ],
 });
+
+export const getGetArtifactCollaborationSettingResponseMock =
+  (): ArtifactCollaborationSetting => ({ presence: true, appsInPages: true });
+
+export const getUpdateArtifactCollaborationSettingResponseMock =
+  (): ArtifactCollaborationSetting => ({ presence: false, appsInPages: true });
 
 export const getGetDeploymentMockHandler = (
   overrideResponse?:
@@ -575,6 +594,75 @@ export const getCheckSetupMockHandler = (
     options,
   );
 };
+
+export const getGetArtifactCollaborationSettingMockHandler = (
+  overrideResponse?:
+    | ArtifactCollaborationSetting
+    | ((
+        info: Parameters<HttpResponseResolver<{ organizationId: string }>>[0],
+      ) =>
+        | Promise<ArtifactCollaborationSetting>
+        | ArtifactCollaborationSetting),
+  options?: RequestHandlerOptions,
+) => {
+  return http.get<{ organizationId: string }>(
+    "*/api/v2/organizations/:organizationId/settings/artifact-collaboration",
+    async (
+      info: Parameters<HttpResponseResolver<{ organizationId: string }>>[0],
+    ) => {
+      return HttpResponse.json(
+        overrideResponse !== undefined
+          ? typeof overrideResponse === "function"
+            ? await overrideResponse(info)
+            : overrideResponse
+          : getGetArtifactCollaborationSettingResponseMock(),
+        { status: 200 },
+      );
+    },
+    options,
+  );
+};
+
+export const getUpdateArtifactCollaborationSettingMockHandler = (
+  overrideResponse?:
+    | ArtifactCollaborationSetting
+    | ((
+        info: Parameters<
+          HttpResponseResolver<
+            { organizationId: string },
+            UpdateArtifactCollaborationSettingRequest
+          >
+        >[0],
+      ) =>
+        | Promise<ArtifactCollaborationSetting>
+        | ArtifactCollaborationSetting),
+  options?: RequestHandlerOptions,
+) => {
+  return http.patch<
+    { organizationId: string },
+    UpdateArtifactCollaborationSettingRequest
+  >(
+    "*/api/v2/organizations/:organizationId/settings/artifact-collaboration",
+    async (
+      info: Parameters<
+        HttpResponseResolver<
+          { organizationId: string },
+          UpdateArtifactCollaborationSettingRequest
+        >
+      >[0],
+    ) => {
+      return HttpResponse.json(
+        overrideResponse !== undefined
+          ? typeof overrideResponse === "function"
+            ? await overrideResponse(info)
+            : overrideResponse
+          : getUpdateArtifactCollaborationSettingResponseMock(),
+        { status: 200 },
+      );
+    },
+    options,
+  );
+};
 export const getOrganizationSettingsMock = () => [
   getGetDeploymentMockHandler(),
   getGetOrganizationSettingsMockHandler(),
@@ -588,4 +676,6 @@ export const getOrganizationSettingsMock = () => [
   getListComputerActionsMockHandler(),
   getGetSetupChecklistMockHandler(),
   getCheckSetupMockHandler(),
+  getGetArtifactCollaborationSettingMockHandler(),
+  getUpdateArtifactCollaborationSettingMockHandler(),
 ];

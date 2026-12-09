@@ -9,7 +9,7 @@ import {
   IconSearch,
   IconTrash,
   IconUsersGroup,
-} from "@tabler/icons-react";
+} from "@/components/icons";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useRef, useState } from "react";
@@ -30,7 +30,10 @@ import {
 } from "@/components/navigation/command-menu";
 import { Item, ItemContent, ItemTitle } from "@/components/ui/item";
 import { agentListQueryOptions } from "@/lib/agents/queries";
-import { signOutMutationOptions } from "@/lib/auth/mutations";
+import {
+  openSignedOutPage,
+  signOutMutationOptions,
+} from "@/lib/auth/mutations";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { useSignOutOffered } from "@/lib/auth/sign-out-offered";
 import { conversationTitle, untitledLine } from "@/lib/channels/label";
@@ -197,7 +200,7 @@ export function MenuSheet({ onClose }: { onClose: () => void }) {
               icon={IconLogout}
               onClick={async () => {
                 const { leaving } = await signOut.mutateAsync();
-                if (!leaving) await navigate({ to: "/sign" });
+                if (!leaving) await openSignedOutPage(navigate);
               }}
               small
             >
@@ -247,7 +250,7 @@ function ConversationRow({
     <div className="flex flex-col gap-2.5 border-border border-b py-3">
       <Item
         className={cn(
-          "flex-nowrap items-start gap-2.5 border-0 p-0 [a]:hover:bg-transparent",
+          "flex-nowrap items-start gap-2.5 border-0 p-0 [a,button]:hover:bg-transparent",
           channel.id === openId && "[&_[data-slot=item-title]]:underline",
         )}
         render={

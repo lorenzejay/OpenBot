@@ -28,6 +28,11 @@
  * expired, and its counter is not below the last one the agent accepted (`readDesiredState`). The
  * reply's own `desired`, `window` and `paused` fields are unsigned: they stay for agents that read
  * them, and an agent that reads the signed desired state ignores them.
+ *
+ * An agent names the release manifest it already holds in a heartbeat header
+ * (`HELD_MANIFEST_HEADER`), and the reply then leaves that manifest's text out (`replyFor`): the
+ * signed digest still binds it, and the agent puts back the text it holds. An agent that names none
+ * gets the manifest in every reply.
  */
 import canonicalize from "canonicalize";
 import { z } from "zod";
@@ -135,6 +140,16 @@ const ChartRef = z.strictObject({
   digest: ociDigest,
 });
 
+/** A Helm chart version, as Chart.yaml writes it: semantic, no leading v. */
+const chartVersion = z
+  .string()
+  .max(128)
+  .regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/);
+
+/** The agent's own chart in a release: where it is, its exact digest, and its chart version, which
+ * the agent compares with the chart it runs from. */
+const AgentChartRef = ChartRef.extend({ version: chartVersion });
+
 export const DesiredState = z.strictObject({
   version: text,
   releaseManifestSha256: sha256Hex,
@@ -147,9 +162,47 @@ export const DesiredState = z.strictObject({
     .string()
     .min(2)
     .max(256 * 1024),
-  charts: z.strictObject({ openbot: ChartRef, bundle: ChartRef }),
+  charts: z.strictObject({
+    openbot: ChartRef,
+    bundle: ChartRef,
+    /**
+     * The release's `openbot-agent` chart: the agent moves its own release to it before the product
+     * (management-agent/src/self-upgrade.ts). Optional, and sent only to an agent whose heartbeat
+     * names its own chart (`AGENT_CHART_HEADER`): an agent from before it reads `charts` strictly
+     * and would refuse the whole desired state over a field it does not know.
+     */
+    agent: AgentChartRef.optional(),
+  }),
 });
 export type DesiredState = z.infer<typeof DesiredState>;
+
+/**
+ * The header on a heartbeat that names the version of the `openbot-agent` chart the agent runs
+ * from, sent by an agent that moves its own release to the release's agent chart. The service puts
+ * `charts.agent` in the desired state it signs for that agent only (`forAgent`); every other agent
+ * gets the desired state without it, as before. A header for the same reason as
+ * `HELD_MANIFEST_HEADER`: a service from before it ignores a header, and would refuse a field.
+ */
+export const AGENT_CHART_HEADER = "openbot-agent-chart";
+
+/** The agent chart version a heartbeat names, or null when it names none or not a chart version. */
+export function agentChartVersion(header: string | null | undefined) {
+  const parsed = chartVersion.safeParse(header?.trim());
+  return parsed.success ? parsed.data : null;
+}
+
+/**
+ * The desired state as it goes to one agent: without `charts.agent` unless the agent named its own
+ * chart (`agentChartVersion`). Null stays null.
+ */
+export function forAgent<T extends { charts: DesiredState["charts"] } | null>(
+  desired: T,
+  agentChart: string | null,
+): T {
+  if (!desired || agentChart !== null || !desired.charts.agent) return desired;
+  const { agent: _agent, ...charts } = desired.charts;
+  return { ...desired, charts };
+}
 
 export const MaintenanceWindow = z.strictObject({
   /** 0 is Sunday. */
@@ -228,6 +281,67 @@ export const HeartbeatReply = z.strictObject({
   commands: z.array(z.union([Command, SignedDesiredState])).max(32),
 });
 export type HeartbeatReply = z.infer<typeof HeartbeatReply>;
+
+/**
+ * The header on a heartbeat that names, as lowercase hex, the SHA-256 of the release manifest the
+ * agent already holds: the one in the last signed desired state it accepted. When that is the
+ * manifest the reply would carry, the service leaves its text out (`replyFor`), so a reply does not
+ * carry the same manifest, up to 256 KiB, every minute. An agent that does not send it (every agent
+ * from before it, and any agent just started) gets the manifest in every reply, as before.
+ *
+ * A header rather than a heartbeat field because the heartbeat is strict: a service from before it
+ * would refuse a field it does not know, and ignores a header.
+ */
+export const HELD_MANIFEST_HEADER = "openbot-held-release-manifest";
+
+/** The held manifest's digest a heartbeat names, or null when it names none or not a SHA-256. */
+export function heldManifestDigest(header: string | null | undefined) {
+  const parsed = sha256Hex.safeParse(header?.trim());
+  return parsed.success ? parsed.data : null;
+}
+
+/** A desired state as a reply may carry it: without its release manifest's text when the agent
+ * holds that manifest already. */
+export const DesiredStateWire = DesiredState.extend({
+  releaseManifest: DesiredState.shape.releaseManifest.optional(),
+});
+export type DesiredStateWire = z.infer<typeof DesiredStateWire>;
+
+function withoutManifest(desired: DesiredState): DesiredStateWire {
+  const { releaseManifest: _manifest, ...rest } = desired;
+  return rest;
+}
+
+/**
+ * The reply as it goes to an agent that holds the manifest named by `held` (`heldManifestDigest`),
+ * or to one that holds none (null): unchanged for none. For one that holds a manifest, the signed
+ * desired state leaves the manifest's text out when its digest is `held`; the signature still
+ * covers that digest (`canonicalDesiredState`), and the agent puts back the text it holds. The
+ * unsigned `desired`, there only for agents from before the signed desired state, goes without its
+ * manifest: an agent that names a held manifest reads only the signed one.
+ */
+export function replyFor(
+  reply: HeartbeatReply,
+  held: string | null,
+):
+  | HeartbeatReply
+  | (Omit<HeartbeatReply, "desired" | "commands"> & {
+      desired: DesiredStateWire | null;
+      commands: unknown[];
+    }) {
+  if (held === null) return reply;
+  return {
+    ...reply,
+    desired: reply.desired ? withoutManifest(reply.desired) : null,
+    commands: reply.commands.map((entry) =>
+      entry.kind === DESIRED_STATE_KIND &&
+      entry.desired &&
+      entry.desired.releaseManifestSha256 === held
+        ? { ...entry, desired: withoutManifest(entry.desired) }
+        : entry,
+    ),
+  };
+}
 
 export const CommandResult = z.strictObject({
   commandId: Command.shape.id,
@@ -381,6 +495,13 @@ export interface AcceptedDesiredState {
   signature: string;
 }
 
+/** The release manifest of the last signed desired state an agent accepted, which it names in its
+ * heartbeat so the reply can leave the text out. Kept in memory: a restarted agent names none. */
+export interface HeldManifest {
+  sha256: string;
+  manifest: string;
+}
+
 export type DesiredStateReading =
   | {
       ok: true;
@@ -409,6 +530,9 @@ export async function readDesiredState(
     publicKey: string;
     installId: string;
     last: AcceptedDesiredState | null;
+    /** The release manifest the agent holds and named in its heartbeat (`HELD_MANIFEST_HEADER`):
+     * put back where the reply left its text out. */
+    held?: HeldManifest | null;
     now?: Date;
   },
 ): Promise<DesiredStateReading> {
@@ -426,7 +550,29 @@ export async function readDesiredState(
       ok: false,
       reason: "the reply carries more than one signed desired state",
     };
-  const parsed = SignedDesiredState.safeParse(found[0]);
+  let candidate = found[0] as { desired?: unknown };
+  const desired = candidate.desired;
+  if (
+    desired !== null &&
+    typeof desired === "object" &&
+    !("releaseManifest" in desired)
+  ) {
+    // Left out because the agent named it as held: the text goes back in, and the digest check
+    // below holds it to the signed digest as it would a manifest the reply carried.
+    const digest = (desired as { releaseManifestSha256?: unknown })
+      .releaseManifestSha256;
+    if (!options.held || digest !== options.held.sha256)
+      return {
+        ok: false,
+        reason:
+          "the reply leaves out a release manifest this agent does not hold",
+      };
+    candidate = {
+      ...candidate,
+      desired: { ...desired, releaseManifest: options.held.manifest },
+    };
+  }
+  const parsed = SignedDesiredState.safeParse(candidate);
   if (!parsed.success)
     return { ok: false, reason: "malformed signed desired state" };
   const signed = parsed.data;
@@ -545,6 +691,8 @@ export async function readCommands(
  * failing the whole reply.
  */
 export const HeartbeatReplyWire = HeartbeatReply.extend({
+  /** Without its manifest's text when the agent named a held manifest (`replyFor`). */
+  desired: DesiredStateWire.nullable(),
   commands: z.array(z.unknown()).max(32),
 });
 

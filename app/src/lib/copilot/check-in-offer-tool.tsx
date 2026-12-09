@@ -1,6 +1,6 @@
 import { useRenderTool } from "@copilotkit/react-core/v2";
 import { OFFER_CHECK_IN_TOOL } from "@openbot/shared/check-in-offer";
-import { IconRadar } from "@tabler/icons-react";
+import { IconRadar } from "@/components/icons";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useParams } from "@tanstack/react-router";
 import { useState } from "react";
@@ -128,14 +128,15 @@ export function CheckInOfferCard({
         {INTERVALS.find(
           (interval) => interval.minutes === watching.intervalMinutes,
         )?.label.toLowerCase() ?? "regularly"}
-        . Change it on {who}'s check-ins.
+        . Change it in {who}'s Routines.
       </p>
     );
   if (declined)
     return (
       <p className="my-2 flex items-center gap-2 text-muted-foreground text-sm">
         <IconRadar aria-hidden className="size-4 shrink-0" />
-        No check-in on {subject}. You can add one from {who}'s check-ins.
+        Not watching {subject}. You can turn on proactivity from {who}'s
+        Routines.
       </p>
     );
 

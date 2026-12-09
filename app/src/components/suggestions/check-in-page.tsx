@@ -1,12 +1,7 @@
-import {
-  IconClock,
-  IconPlayerPlay,
-  IconRadar,
-  IconRepeat,
-} from "@tabler/icons-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { type LinkProps, useNavigate } from "@tanstack/react-router";
 import { useId, useState } from "react";
+import { IconRadar } from "@/components/icons";
 import {
   PageRows,
   PageSection,
@@ -33,7 +28,6 @@ import {
   ItemActions,
   ItemContent,
   ItemDescription,
-  ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
 import {
@@ -45,25 +39,28 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import { agentListQueryOptions } from "@/lib/agents/queries";
+import { agentListQueryOptions, agentQueryOptions } from "@/lib/agents/queries";
+import { failureSaid } from "@/lib/load-failure";
+import { stopIfNeedsCard } from "@/lib/plan/queries";
 import {
   changeProactiveSettingMutationKey,
   changeProactiveSettingMutationOptions,
   type ProactiveChange,
   type ProactiveSetting,
   proactiveSettingsQueryOptions,
+  watchedSubject,
 } from "@/lib/proactive";
-import { stopIfNeedsCard } from "@/lib/plan/queries";
 import { cn } from "@/lib/utils";
 import { queryClient } from "@/query-client";
 import {
+  blockedLabel,
   checkInStatus,
   intervalItems,
   intervals,
   lastCheckInLine,
-  useCheckInsBlocked,
+  type ProactivityOff,
+  useProactivityOff,
 } from "./proactive-panel";
-import { failureSaid } from "@/lib/load-failure";
 
 /**
  * A check-in's page at `/routines/check-ins/$checkInId`, reached from its row on a Routines list,
@@ -82,7 +79,7 @@ export function CheckInRoutePage({
   const settings = useQuery(proactiveSettingsQueryOptions());
   const bots = useQuery(agentListQueryOptions());
   const hidden = useQuery(agentListQueryOptions(true));
-  const blocked = useCheckInsBlocked();
+  const off = useProactivityOff();
   const deleted = useDeletedHere<{
     setting: { id: string };
     change: ProactiveChange;
@@ -93,6 +90,20 @@ export function CheckInRoutePage({
   );
   const back = routinesOf(agentId);
   const setting = settings.data?.find((row) => row.id === checkInId);
+  const listedBot = [...(bots.data ?? []), ...(hidden.data ?? [])].find(
+    (bot) => bot.id === setting?.botId,
+  );
+  const listed = listedBot?.name;
+  // A Bot neither list has is read on its own, so the page still says its real name.
+  const alone = useQuery({
+    ...agentQueryOptions(setting?.botId ?? ""),
+    enabled:
+      setting !== undefined &&
+      bots.isSuccess &&
+      hidden.isSuccess &&
+      listed === undefined,
+    retry: false,
+  });
   if (!setting)
     return (
       <RoutineDetailMissing
@@ -103,15 +114,15 @@ export function CheckInRoutePage({
         read={settings}
       />
     );
-  const botName =
-    [...(bots.data ?? []), ...(hidden.data ?? [])].find(
-      (bot) => bot.id === setting.botId,
-    )?.name ?? "A Bot";
+  const botName = listed ?? alone.data?.name ?? "A Bot";
+  // A Bot at an AG-UI address looks with its own agent there.
+  const ownAgent = Boolean(listedBot?.endpoint ?? alone.data?.endpoint);
   return (
     <CheckInPage
       back={back}
-      blocked={blocked}
+      off={off}
       botName={botName}
+      ownAgent={ownAgent}
       key={setting.id}
       setting={setting}
     />
@@ -120,19 +131,24 @@ export function CheckInRoutePage({
 
 /**
  * Everything about one check-in: whether it is on, running it now, how often it looks, and removing
- * it. Each takes effect at once, as it did in the dialog; Remove, the last row, asks first, then
- * returns to the list.
+ * it. Each takes effect at once; Remove, the last row, asks first, then returns to the list.
  */
 export function CheckInPage({
   setting,
   botName,
-  blocked,
+  off,
   back,
+  ownAgent = false,
 }: {
   setting: ProactiveSetting;
   botName: string;
-  /** Why no check-in runs for this person right now, or null. */
-  blocked: string | null;
+  /**
+   * Whether the Bot runs at an AG-UI address somebody connected: it looks with its own agent there,
+   * whose own tools OpenBot can't hold to reads, and the page says so.
+   */
+  ownAgent?: boolean;
+  /** Who turned proactivity off for this person, so no check-in runs for them now, or null. */
+  off: ProactivityOff;
   /** The Routines list it came from. */
   back: LinkProps;
 }) {
@@ -142,6 +158,12 @@ export function CheckInPage({
     changeProactiveSettingMutationOptions(queryClient),
   );
   const [confirming, setConfirming] = useState(false);
+  const blocked = blockedLabel(off);
+  /*
+   * The admin's choice is theirs: the switch shows off and can't be pressed, as the person's own
+   * switch in Notifications does, and the person's choice is kept for when it is back on.
+   */
+  const locked = off === "admin";
   const last = lastCheckInLine(setting.lastRun);
   const outcome = setting.lastRun?.outcome;
   /*
@@ -155,27 +177,25 @@ export function CheckInPage({
     !(setting.lastRun && Date.parse(setting.lastRun.startedAt) >= queuedAt);
   const removing =
     change.isPending && change.variables.change.kind === "remove";
+  const subject = watchedSubject(setting.subject, botName);
 
   return (
     <PageShell
       backButton={{ label: "Routines", linkProps: back }}
-      description={[setting.subject ? botName : null, setting.focus]
+      description={[subject ? botName : null, setting.focus]
         .filter(Boolean)
         .join(" · ")}
-      title={setting.subject || `${botName}'s check-ins`}
+      title={subject || `${botName}'s proactivity`}
     >
       {/* What can be done to it now. The page title names it, so this section has no heading. */}
       <PageSection>
         <PageRows>
           <Item size="sm">
-            <ItemMedia variant="icon">
-              <IconClock />
-            </ItemMedia>
             <ItemContent>
               <ItemTitle>{checkInStatus(setting, blocked)}</ItemTitle>
               {onItsWay ? (
                 <ItemDescription>
-                  Queued. It checks in within a minute.
+                  Queued. It looks within a minute.
                 </ItemDescription>
               ) : last ? (
                 <ItemDescription
@@ -189,25 +209,40 @@ export function CheckInPage({
               ) : null}
             </ItemContent>
           </Item>
+          {ownAgent ? (
+            <>
+              <Separator />
+              <Item size="sm">
+                <ItemContent>
+                  <ItemTitle>Looks with its own agent</ItemTitle>
+                  <ItemDescription className="line-clamp-none">
+                    OpenBot can't stop that agent's own tools from making
+                    changes. Anything it raises still needs your approval.
+                  </ItemDescription>
+                </ItemContent>
+              </Item>
+            </>
+          ) : null}
           <Separator />
           <Item size="sm">
-            <ItemMedia variant="icon">
-              <IconRadar />
-            </ItemMedia>
             <ItemContent>
               <ItemTitle>On</ItemTitle>
               <ItemDescription>
-                {setting.enabled
-                  ? "It looks on its own, and tells you when something needs you."
-                  : "Off. It won't look until you turn it on."}
+                {!setting.enabled
+                  ? "Paused. It won't look until you turn it on."
+                  : off === "admin"
+                    ? "It looks again once your admin turns proactivity back on."
+                    : off === "self"
+                      ? "It looks again once you turn proactivity back on in Notifications."
+                      : "It looks on its own, and tells you when something needs you."}
               </ItemDescription>
             </ItemContent>
             <ItemActions>
               {/* Binary and immediate: it takes effect when switched, there is no save. */}
               <Switch
-                aria-label="Check-ins on"
-                checked={setting.enabled}
-                disabled={change.isPending}
+                aria-label="Proactivity on"
+                checked={setting.enabled && !locked}
+                disabled={change.isPending || locked}
                 onCheckedChange={(next) => {
                   if (next !== setting.enabled)
                     change.mutate({ setting, change: { kind: "toggle" } });
@@ -230,9 +265,6 @@ export function CheckInPage({
             }
             size="sm"
           >
-            <ItemMedia variant="icon">
-              <IconPlayerPlay />
-            </ItemMedia>
             <ItemContent>
               <ItemTitle>
                 {change.isPending && change.variables.change.kind === "run"
@@ -240,17 +272,16 @@ export function CheckInPage({
                   : "Run now"}
               </ItemTitle>
               <ItemDescription>
-                {setting.enabled
-                  ? "Looks now, instead of waiting for the next time. It only reads."
-                  : "It's off. Turn it on first."}
+                {!setting.enabled
+                  ? "It's paused. Turn it on first."
+                  : ownAgent
+                    ? "Looks now, instead of waiting for the next time."
+                    : "Looks now, instead of waiting for the next time. It only reads."}
               </ItemDescription>
             </ItemContent>
           </Item>
           <Separator />
           <Item size="sm">
-            <ItemMedia variant="icon">
-              <IconRepeat />
-            </ItemMedia>
             <ItemContent>
               <ItemTitle>
                 <label htmlFor={`${id}-interval`}>How often</label>
@@ -290,7 +321,7 @@ export function CheckInPage({
               change.reset();
               setConfirming(true);
             }}
-            title="Remove check-in"
+            title="Remove proactive check"
           />
         </PageRows>
         {change.error && !confirming ? (
@@ -303,7 +334,7 @@ export function CheckInPage({
       <Dialog onOpenChange={setConfirming} open={confirming}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Remove this check-in?</DialogTitle>
+            <DialogTitle>Remove this proactive check?</DialogTitle>
             <DialogDescription>
               {botName} stops looking at this for good. You can't undo this.
             </DialogDescription>

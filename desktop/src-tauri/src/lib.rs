@@ -1,7 +1,10 @@
 //! The parts of the shell that are worth testing without a window around them.
 pub mod acquire;
+pub mod agent_sync;
 pub mod ai_connection;
+pub mod app_location;
 pub mod app_update;
+pub mod backoff;
 pub mod chatgpt_sign_in;
 pub mod claude_sign_in;
 pub mod cli_release;
@@ -29,6 +32,7 @@ pub mod local_eval_state;
 pub mod local_images;
 pub mod local_update;
 pub mod logging;
+pub mod long_poll;
 pub mod loopback_redirect;
 pub mod machine_size;
 pub mod move_to_cloud;
@@ -49,6 +53,7 @@ pub mod provider;
 pub mod provider_oauth;
 pub mod pull_metrics;
 pub mod quiet;
+pub mod rate_limited;
 pub mod recorder_external;
 pub mod recorder_host;
 pub mod recorder_install;

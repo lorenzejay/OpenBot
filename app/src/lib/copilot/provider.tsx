@@ -7,12 +7,15 @@ import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useMemo } from "react";
 import { withClientName } from "@/lib/client";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
+import { apiUrl } from "@/lib/embed/config";
 import {
   organizationHeaders,
   useCurrentOrganizationId,
 } from "@/lib/organizations/current";
 import { generativeUiProviderOptions } from "./a2ui";
 import { ActiveBotProvider } from "./active-bot";
+import { ArtifactCommentTools } from "./artifact-comment-tools";
+import { ArtifactTools } from "./artifact-tools";
 import { BotOffers } from "./bot-offer";
 import { BotTools } from "./bot-tools";
 import { CheckInOfferTool } from "./check-in-offer-tool";
@@ -20,12 +23,19 @@ import { CodingTools } from "./coding-tools";
 import { ComputerTools } from "./computer-tools";
 import { EscalationTool } from "./escalation-tool";
 import { GalleryTools } from "./gallery-tools";
+import { GenerateImageTool } from "./generate-image-tool";
 import { GENERATIVE_UI_DESIGN_SKILL } from "./generative-ui";
 import { HandoffTool } from "./handoff-tool";
+import { MemoryTools } from "./memory-tool";
+import { NextStepTool } from "./next-step-tool";
 import { OrchestrationTools } from "./orchestration-tools";
+import { OwnBrowserTools } from "./own-browser-tools";
+import { PlanTool } from "./plan-tool";
 import { SandboxedTools } from "./sandboxed-tools";
+import { SendFileTool } from "./send-file-tool";
 import { SignInTool } from "./sign-in-tool";
 import { SkillTools } from "./skill-tools";
+import { SurfaceLifecycle } from "./surface-lifecycle";
 
 /**
  * The CopilotKit client, wrapped once for the whole authenticated app.
@@ -60,7 +70,7 @@ export function CopilotProvider({ children }: { children: ReactNode }) {
   return (
     <CopilotKitProvider
       enableInspector={false}
-      runtimeUrl="/api/copilotkit"
+      runtimeUrl={apiUrl("/api/copilotkit")}
       credentials="include"
       headers={headers}
       properties={properties}
@@ -83,6 +93,11 @@ export function CopilotProvider({ children }: { children: ReactNode }) {
         ? { openGenerativeUI: { designSkill: GENERATIVE_UI_DESIGN_SKILL } }
         : {})}
     >
+      {/*
+        First, before anything can read a surface: one part of a drawn answer that the browser can't
+        show leaves the rest drawn and the surface open to a fix. See surface-lifecycle.ts.
+      */}
+      <SurfaceLifecycle />
       {/* Computer tools act on the Bot that made the call, which is usually the one on screen. */}
       <ActiveBotProvider>
         {/* Each run is offered its own Bot's tools, never the screen's; see bot-offer.ts. */}
@@ -98,8 +113,24 @@ export function CopilotProvider({ children }: { children: ReactNode }) {
         <EscalationTool />
         {/* A Bot handing work into a task thread, reacting, or giving a thread's link. Server-run. */}
         <OrchestrationTools />
+        {/* A Bot making, changing, finding, exporting and sharing artifacts. Answered on the server. */}
+        <ArtifactTools />
         {/* A Bot offering a check-in on what the two of them just looked at. Runs on the server. */}
         <CheckInOfferTool />
+        {/* A Bot raising something for the person, with Work on it and Hide. Runs on the server. */}
+        <NextStepTool />
+        {/* A Bot saving to the person's memory, and their one press to confirm it. Server-run. */}
+        <MemoryTools />
+        {/* A Bot making a picture: its card, from the call and its stored answer. Runs on the server. */}
+        <GenerateImageTool />
+        {/* A Bot sending a file with its contents: the file's card, from its stored answer. Server-run. */}
+        <SendFileTool />
+        {/* A Bot working in the person's own signed-in browser: the page's card. Runs on the server. */}
+        <OwnBrowserTools />
+        {/* A Bot's checklist of a long job, open while it runs. Answered on the server. */}
+        <PlanTool />
+        {/* A Bot reading, answering and resolving comments on an artifact. Runs on the server. */}
+        <ArtifactCommentTools />
         {/* A coding harness Bot's own tools, which it runs itself: commands, diffs and its plan. */}
         <CodingTools />
         {/* Gallery tools are registered once; their handlers ask about the Bot that made the call (see botOfCall). */}

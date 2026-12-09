@@ -7,6 +7,7 @@ import {
   spyOn,
   test,
 } from "bun:test";
+import { runInNewContext } from "node:vm";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import {
   createMemoryHistory,
@@ -20,6 +21,7 @@ import {
   installAppErrorReporting,
   ReportedErrorComponent,
   resetAppErrorReports,
+  stackFiles,
 } from "@/lib/error-reporting";
 import { setCurrentOrganization } from "@/lib/organizations/current";
 import { router as appRouter } from "@/router";
@@ -29,10 +31,12 @@ import { settleReactWork } from "./settle-react-work";
  * An error the app did not handle reaches OpenBot's own server, at the API's app-errors address,
  * never a telemetry service: the browser holds no key. The router's error screen sends one report
  * for the error it shows, however often it draws; so do an error the page throws and a promise
- * nobody handled; and before the person's organization is known nothing is sent.
+ * nobody handled. Before the person's organization is known (signing in) a report goes to the
+ * address that names no organization, and the once-per-error and ten-per-page bounds hold across both.
  */
 
 const APP_ERRORS = "/api/v2/organizations/default/app-errors";
+const SIGNED_OUT_APP_ERRORS = "/api/v2/app-errors";
 const originalFetch = globalThis.fetch;
 let reports: {
   url: string;
@@ -88,6 +92,112 @@ function renderBrokenScreen(message: string) {
   return render(<RouterProvider router={router} />);
 }
 
+test("a stack's addresses are read as Chromium, WebKit and Firefox write them, top first", () => {
+  // Cloudflare's refusal on OpenBot Cloud, 3 December 2026, as each engine wrote it.
+  expect(
+    stackFiles(
+      "TypeError: This document requires 'TrustedHTML' assignment.\n    at HTMLDocument.c (https://my.open.bot/sign:291:154)",
+    ),
+  ).toEqual(["https://my.open.bot/sign"]);
+  expect(stackFiles("c@https://my.open.bot/sign:291:145")).toEqual([
+    "https://my.open.bot/sign",
+  ]);
+  // And as Firefox 161 wrote it, on the home page, 6 December 2026.
+  expect(stackFiles("c@https://my.open.bot/:321:143\n")).toEqual([
+    "https://my.open.bot/",
+  ]);
+  // OpenBot's own files, on a port, a frame with no name, and a line the engine wrote no address for.
+  expect(
+    stackFiles(
+      "TypeError: x\n    at https://openbot.test/fixture.js:18441:15\n    at f (http://localhost:5173/src/lib/a.tsx?t=1:3:9)\n    at new Promise (<anonymous>)",
+    ),
+  ).toEqual([
+    "https://openbot.test/fixture.js",
+    "http://localhost:5173/src/lib/a.tsx?t=1",
+  ]);
+  expect(
+    stackFiles("parse@[native code]\n@https://openbot.test/fixture.js:1:2"),
+  ).toEqual(["https://openbot.test/fixture.js"]);
+  expect(stackFiles(undefined)).toEqual([]);
+});
+
+/**
+ * FOUND ON OPENBOT CLOUD, 6 December 2026. Firefox refuses Cloudflare's loader in its hidden frame,
+ * as Chromium and WebKit do, but in its own words: Firefox names no Trusted Type, so the refusal
+ * wasn't recognised and 69 reached PostHog from Firefox 161 in two days, enough to set off the alert
+ * for a spike in error kinds. Each was the frame's TypeError with one line of stack, in the page's
+ * own markup: `c@https://…/:321:143`.
+ */
+const FIREFOX_REFUSAL =
+  "Element.innerHTML setter: Sink type mismatch violation blocked by CSP";
+
+/** An error made in another realm, as a frame's is: not `instanceof` this window's `Error`. */
+function frameTypeError(message: string, stack: string): Error {
+  const error = runInNewContext(
+    `new TypeError(${JSON.stringify(message)})`,
+  ) as Error;
+  error.stack = stack;
+  return error;
+}
+
+/** An error nobody caught reaching the window, with where Firefox says it was thrown. */
+function throwAtWindow(
+  error: Error,
+  file: string,
+  line: number,
+  column: number,
+) {
+  window.dispatchEvent(
+    new ErrorEvent("error", {
+      error,
+      message: `TypeError: ${error.message}`,
+      filename: file,
+      lineno: line,
+      colno: column,
+    }),
+  );
+}
+
+test("Firefox's refusal of Cloudflare's loader is not reported, and OpenBot's own Firefox refusals are", async () => {
+  // Cloudflare's script at the end of the page's body, naming its loader.
+  const cloudflare = document.createElement("script");
+  cloudflare.text =
+    "(function(){var a='/cdn-cgi/challenge-platform/scripts/jsd/main.js'})();";
+  document.body.append(cloudflare);
+  try {
+    installAppErrorReporting();
+    const page = window.location.href;
+    // Cloudflare's: made in its frame, thrown from the page's own markup.
+    const cloudflares = frameTypeError(FIREFOX_REFUSAL, `c@${page}:321:143\n`);
+    expect(cloudflares instanceof Error).toBe(false);
+    throwAtWindow(cloudflares, page, 321, 143);
+    // OpenBot's own refusals, the same message from its own file: in a frame, and in this window.
+    const ownFile = new URL("/assets/index-a1b2c3.js", page).href;
+    throwAtWindow(
+      frameTypeError(
+        "HTMLScriptElement.src setter: Sink type mismatch violation blocked by CSP",
+        `draw@${ownFile}:12:34\n`,
+      ),
+      ownFile,
+      12,
+      34,
+    );
+    const inWindow = new TypeError(FIREFOX_REFUSAL);
+    inWindow.stack = `paint@${ownFile}:56:78\n`;
+    throwAtWindow(inWindow, ownFile, 56, 78);
+    await waitFor(() => expect(reports).toHaveLength(2));
+    await settleReactWork();
+    expect(reports.map((report) => report.body.message)).toEqual([
+      "HTMLScriptElement.src setter: Sink type mismatch violation blocked by CSP",
+      FIREFOX_REFUSAL,
+    ]);
+    for (const report of reports)
+      expect(String(report.body.stack)).toContain("/assets/index-a1b2c3.js");
+  } finally {
+    cloudflare.remove();
+  }
+});
+
 test("the app's error screen is the reporting one", () => {
   expect(appRouter.options.defaultErrorComponent).toBe(ReportedErrorComponent);
 });
@@ -100,7 +210,7 @@ test("a screen that throws shows the error screen and sends one report, through 
     );
     await waitFor(() =>
       expect(
-        view.getByRole("heading", { name: "Something went wrong" }),
+        view.getByRole("heading", { name: "This page couldn't be shown" }),
       ).toBeTruthy(),
     );
     await waitFor(() => expect(reports).toHaveLength(1));
@@ -145,12 +255,70 @@ test("an error the page throws and a promise nobody handled are each reported on
   expect(reports.every((report) => report.url === APP_ERRORS)).toBe(true);
 });
 
-test("before the person's organization is known, nothing is sent", async () => {
+function rejectUnhandled(reason: unknown) {
+  const rejection = new Event("unhandledrejection") as Event & {
+    reason: unknown;
+  };
+  rejection.reason = reason;
+  window.dispatchEvent(rejection);
+}
+
+test("before the person's organization is known, an error is still reported, naming no organization", async () => {
   installAppErrorReporting();
   setCurrentOrganization(undefined);
+  const thrown = new TypeError("while signing in");
   window.dispatchEvent(
-    new ErrorEvent("error", { error: new Error("while signing in") }),
+    new ErrorEvent("error", { error: thrown, message: thrown.message }),
   );
+  rejectUnhandled(new Error("the sign-in answer never came"));
+  await waitFor(() => expect(reports).toHaveLength(2));
   await settleReactWork();
-  expect(reports).toHaveLength(0);
+  expect(reports).toHaveLength(2);
+  expect(reports.map((report) => report.url)).toEqual([
+    SIGNED_OUT_APP_ERRORS,
+    SIGNED_OUT_APP_ERRORS,
+  ]);
+  expect(reports.every((report) => report.keepalive === true)).toBe(true);
+  expect(reports.every((report) => Boolean(report.key))).toBe(true);
+  expect(reports[0]?.body).toMatchObject({
+    source: "window_error",
+    type: "TypeError",
+    message: "while signing in",
+    surface: "web",
+  });
+  expect(reports[1]?.body).toMatchObject({
+    source: "unhandled_rejection",
+    type: "Error",
+    message: "the sign-in answer never came",
+    surface: "web",
+  });
+});
+
+test("signed in or not, the same error is sent once and a page sends at most ten", async () => {
+  installAppErrorReporting();
+  setCurrentOrganization(undefined);
+  const thrown = new Error("thrown before and after signing in");
+  window.dispatchEvent(
+    new ErrorEvent("error", { error: thrown, message: thrown.message }),
+  );
+  setCurrentOrganization("default");
+  window.dispatchEvent(
+    new ErrorEvent("error", { error: thrown, message: thrown.message }),
+  );
+  rejectUnhandled(thrown);
+  await waitFor(() => expect(reports).toHaveLength(1));
+  expect(reports[0]?.url).toBe(SIGNED_OUT_APP_ERRORS);
+
+  // Twelve more, each different, half before the organization is known and half after.
+  for (let index = 0; index < 12; index += 1) {
+    setCurrentOrganization(index % 2 === 0 ? undefined : "default");
+    rejectUnhandled(new Error(`different error ${index}`));
+  }
+  await waitFor(() => expect(reports).toHaveLength(10));
+  await settleReactWork();
+  expect(reports).toHaveLength(10);
+  expect(reports.filter((report) => report.url === APP_ERRORS)).toHaveLength(4);
+  expect(
+    reports.filter((report) => report.url === SIGNED_OUT_APP_ERRORS),
+  ).toHaveLength(6);
 });

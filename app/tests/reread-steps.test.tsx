@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import type { Message } from "@ag-ui/core";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { toVisibleChatItems } from "../src/components/channels/chat-messages";
 import {
   groupToolSteps,
@@ -102,15 +102,20 @@ test("a run of rereads is one row that counts them, and a different step between
   // One on its own keeps its own words.
   expect(view.getAllByText("Reread an earlier result")).toHaveLength(1);
   // Each row's own line, as it reads with nothing opened.
-  const rows = [...view.container.querySelectorAll("ol > li")].map((row) =>
-    (row.querySelector("summary") ?? row).textContent?.replace(/^▸/, ""),
-  );
+  const rows = [...view.container.querySelectorAll("ol > li")].map((row) => {
+    const line = (row.querySelector("summary") ?? row).cloneNode(
+      true,
+    ) as Element;
+    for (const decoration of line.querySelectorAll("[aria-hidden]"))
+      decoration.remove();
+    return line.textContent;
+  });
   expect(rows).toEqual([
-    "Fetch emailsGmail",
+    "Fetch emails",
     "Reread 12 earlier results",
-    "Fetch emailsGmail",
+    "Fetch emails",
     "Reread 3 earlier results",
-    "Fetch emailsGmail",
+    "Fetch emails",
     "Reread an earlier result",
   ]);
 });
@@ -129,7 +134,11 @@ test("while the last reread runs, the one row says it is rereading", () => {
   fireEvent(line, new Event("toggle"));
   expect(view.queryByRole("list", { name: "Working now" })).toBeNull();
   expect(view.getByText("Rereading earlier results")).toBeDefined();
-  expect(view.getByText("In progress")).toBeDefined();
+  expect(
+    within(view.getByRole("list", { name: "Tool steps" })).getByText(
+      "In progress",
+    ),
+  ).toBeDefined();
   expect(view.queryByText("Reread an earlier result")).toBeNull();
   expect(view.container.querySelectorAll("ol > li")).toHaveLength(2);
 });

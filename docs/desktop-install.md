@@ -37,7 +37,10 @@ The access token and the organisation the person picked are added only to reques
 API (`/api/...` and `/.well-known/...`); the app's pages and files, and anything else the same host
 name serves, such as another service's socket, are passed on without them. The relay answers only its own `127.0.0.1:<port>`, only to the
 window (a secret made for each run, carried in a cookie the relay sets), and never follows a
-redirect to another host.
+redirect to another host. It listens at the port it had last time, kept in `relay.json` beside
+`connection.json`, so the window's origin, and the settings the app keeps in the browser's storage
+there, stay the same through a quit and an update; only when another program has that port does it
+take a new one, which it keeps from then on.
 
 What is about OpenBot on this computer is not there while the app is connected:
 
@@ -148,6 +151,13 @@ current UUID through `CPK_TELEMETRY_ID` when it starts. Only the native desktop 
 separate telemetry Compose override; shared Compose and Enterprise charts are unchanged. The handoff
 adds no readable PII or user content. Opaque account linking is pseudonymous, not anonymous.
 
+A sign-in to OpenBot Cloud, while the person shares usage data, also tells OpenBot Cloud the
+installation id (the UUID above) once: OpenBot Cloud's page sends it after the window's sign-in, and the desktop
+sends it after Move to Cloud's. It joins this installation's events with OpenBot Cloud's pseudonym
+for the person. Only OpenBot Cloud's own address is told, never a company's OpenBot or Cloud's
+staging copy, since sharing usage data is consent to CopilotKit
+([OpenBot Cloud sign-in link](../desktop/TELEMETRY.md#openbot-cloud-sign-in-link)).
+
 Nothing here can keep OpenBot from opening. Sign-in and Start never wait for `telemetry link`: Start
 hands the runtime the identity as it stands and links afterwards, so an account change found then
 reaches the runtime at the next Start. Required CLI calls preempt optional linking, and duplicate
@@ -200,12 +210,14 @@ fill a gap. Three rules hold that boundary:
   and comes up over every window. Raised on a timer after a line on OpenBot's window, it came up over
   the browser's sign-in page on the 1.2.0 Mac run while that line sat behind the browser. The
   prompt says why in OpenBot's words (`do shell script ... with prompt`). Closing it without a
-  password is said plainly, with Try again, and Install asks again by itself after a short wait
-  (`ASK_AGAIN_AFTER`). Windows installs Podman for the person's own account with no prompt. When
-  WSL is missing, the Windows blocker says what Windows will ask and starts the change by itself;
-  a declined administrator prompt is asked again the same way. The restart after it is the one
-  step that waits for the person's click: OpenBot never restarts the computer on its own, because
-  the person may have unsaved work open.
+  password is said plainly, with Try again, and Install waits for it: a closed prompt is the
+  person's answer, and nothing raises it again by itself (1.2.7 did every 15 s, forever). Docker
+  Desktop's update does the same, and starts the old Docker Desktop again while it waits, so the
+  person is never left without Docker. Windows installs Podman for the person's own account with no
+  prompt. When WSL is missing, the Windows blocker says what Windows will ask and starts the change
+  by itself; a declined administrator prompt waits for Try again the same way. The restart after
+  it is the one step that waits for the person's click: OpenBot never restarts the computer on its
+  own, because the person may have unsaved work open.
 - **On Windows, the engine's disk follows the install folder.** OpenBot's Podman machine is a WSL
   disk of about 40 GB. By default, Podman puts that disk in the user profile, usually on C:, for
   every install folder.

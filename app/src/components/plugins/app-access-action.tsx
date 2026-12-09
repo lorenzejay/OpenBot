@@ -27,11 +27,11 @@ import {
   appAccessKeys,
   botAppQueryOptions,
 } from "@/lib/app-access/queries";
-import { addDirectoryAppMutationOptions } from "@/lib/apps/mutations";
 import {
   SHARED_BOT_APPS,
   YOUR_OWN_BOT_INSTEAD,
 } from "@/lib/app-access/restriction";
+import { addDirectoryAppMutationOptions } from "@/lib/apps/mutations";
 import {
   appSetupQueryOptions,
   directoryAppsQueryOptions,
@@ -41,6 +41,7 @@ import { isOrganizationAdmin } from "@/lib/auth/roles";
 import { appPageReads, useOpenAppPage } from "@/lib/connections/open-app-page";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { useAppsOpen } from "@/lib/enterprise/apps-open";
+import { inBackground } from "@/lib/in-background";
 import { useManagePaths } from "@/lib/manage-paths";
 import {
   type AdminName,
@@ -48,6 +49,7 @@ import {
   withAdmins,
 } from "@/lib/organizations/admin-names";
 import { useOrganizationAdmins } from "@/lib/organizations/queries";
+import { invalidateAppConnection } from "@/lib/plugins/mutations";
 import { queryClient } from "@/query-client";
 
 /**
@@ -563,7 +565,8 @@ function useConnectOnceOn(agentId: string, tab: ConnectInNewTab) {
 
   /**
    * What is left once the app is on: the app to sign in to, or the step that takes the sign-in's
-   * place. The grants a Bot is offered are read per conversation, so every query is read again.
+   * place. The grants a Bot is offered are read per conversation, so every read of the app's access
+   * and of what each Bot holds is read again (`invalidateAppConnection`).
    */
   const whatIsLeft = async (
     app: string,
@@ -586,8 +589,11 @@ function useConnectOnceOn(agentId: string, tab: ConnectInNewTab) {
       now.connectedAt === null
     )
       return { next: () => toKeyForm(now.key) };
+    // Nothing left: the card already reads the app as it now is, and the rest follows behind it.
     if (now.state !== "not_connected")
-      return { next: () => queryClient.invalidateQueries() };
+      return {
+        next: async () => inBackground(invalidateAppConnection(queryClient)),
+      };
     if (now.connect === "key") return { next: () => toKeyForm(now.key) };
     return { signIn: now.key };
   };
@@ -597,7 +603,7 @@ function useConnectOnceOn(agentId: string, tab: ConnectInNewTab) {
    * are in (`appPageReads`), so the card never reads as done while the page is still on its way.
    */
   const toKeyForm = async (app: string) => {
-    void queryClient.invalidateQueries();
+    void invalidateAppConnection(queryClient);
     await appPageReads(queryClient).catch(() => undefined);
     return navigate(keyForm(app));
   };
@@ -618,7 +624,7 @@ function useConnectOnceOn(agentId: string, tab: ConnectInNewTab) {
               return null;
             } catch (thrown) {
               // A refusal is drawn from the mutation's error; a failed read leaves the card's state.
-              void queryClient.invalidateQueries();
+              void invalidateAppConnection(queryClient);
               throw thrown;
             }
           })
@@ -636,7 +642,7 @@ function useConnectOnceOn(agentId: string, tab: ConnectInNewTab) {
             tab.stopWaiting();
             tab.open(left.signIn);
           })
-          .catch(() => queryClient.invalidateQueries()),
+          .catch(() => inBackground(invalidateAppConnection(queryClient))),
       );
     },
   };
@@ -844,11 +850,13 @@ function AdminAction({
     if (!pending.current || !signedIn || access.state !== "not_granted") return;
     pending.current = false;
     stopWaiting();
-    // Its tools are listed now, so this press gives them. A refusal is drawn from `approve.error`.
+    /*
+     * Its tools are listed now, so this press gives them. A refusal is drawn from `approve.error`;
+     * either way the write reads again what it moved (`approveBotAppMutationOptions`).
+     */
     approve
       .mutateAsync({ agentId, app: access.key, actions })
-      .then(() => queryClient.invalidateQueries())
-      .catch(() => queryClient.invalidateQueries());
+      .catch(() => undefined);
   }, [signedIn, access.state]);
 
   const oneClick =
@@ -987,7 +995,7 @@ function AdminAction({
  * AN APP CONNECTED WITH A TYPED KEY is connected on its page in Settings, as `ConnectAction` sends it;
  * coming back, the app reads connected and the button says Allow.
  *
- * AND THEN THE TASK CARRIES ON. Every query is read again once the app is given, so the card sees the
+ * AND THEN THE TASK CARRIES ON. The app's reads are read again once it is given, so the card sees the
  * app ready and carries the conversation on (`lib/copilot/carry-on.ts`).
  *
  * With `actions`, the press gives exactly those, for a Bot that holds the app and needs them too.
@@ -1010,11 +1018,8 @@ function OwnerGiveAction({
   /** Pressed while the account still had to be connected: give it as soon as it is. */
   const pending = useRef(false);
 
-  const giveNow = () =>
-    give.mutate(
-      { agentId, app: access.key, actions },
-      { onSuccess: () => void queryClient.invalidateQueries() },
-    );
+  // What the give moved is read again by the write itself (`giveBotAppMutationOptions`).
+  const giveNow = () => give.mutate({ agentId, app: access.key, actions });
 
   useEffect(() => {
     if (!waiting) return;
@@ -1359,9 +1364,10 @@ function ConnectAction({
   /*
    * WATCHING THE SERVER WHILE A CONSENT IS OPEN in the other tab, because the return trip proves
    * nothing. The whole app-access view is refreshed every two seconds until this app stops being
-   * this person's to connect — which is what unmounts this component — and then everything once,
-   * because the grants a Bot is offered are read per conversation and the turn after this has to
-   * be asked against a store that knows about the new account.
+   * this person's to connect — which is what unmounts this component — and then every read of the
+   * app and of what each Bot holds once (`invalidateAppConnection`), because the grants a Bot is
+   * offered are read per conversation and the turn after this has to be asked against a store that
+   * knows about the new account.
    */
   useEffect(() => {
     if (!waiting) return;
@@ -1374,7 +1380,7 @@ function ConnectAction({
   waited.current ||= waiting;
   useEffect(
     () => () => {
-      if (waited.current) void queryClient.invalidateQueries();
+      if (waited.current) void invalidateAppConnection(queryClient);
     },
     [],
   );

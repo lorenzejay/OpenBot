@@ -20,9 +20,7 @@
 //! or on this computer) with its sign-in routes and the logins remembered for it, these windows,
 //! and the account on record. The page is answered how the sign-in went, or a refusal's sentence;
 //! nothing is emitted.
-use openbot_desktop_lib::move_to_cloud::{
-    their_own_organization, Api, CredentialFailure, SignedIn,
-};
+use openbot_desktop_lib::move_to_cloud::{their_own_organization, Api};
 use openbot_desktop_lib::onepassword::fill::{
     fill, Begun, Confirmed, FillUi, Filled, Picked, Picking,
 };
@@ -64,6 +62,9 @@ pub(crate) struct State {
     picker: Picker,
     /// The bundled helper, once a fill needed it (`vault`): None in a build without one.
     helper: OnceLock<Option<Arc<HelperProcess>>>,
+    /// Whether 1Password fills are turned on for this run (`enabled`): read from the environment
+    /// once, the first time anything asks.
+    enabled: OnceLock<bool>,
     /// Who rebuilds the menus when fills pause or are allowed again: None is the app's own
     /// (`menu_refresh`); a test sets one that records each call.
     pub(crate) menu_refresh: Mutex<Option<Arc<dyn MenuRefresh>>>,
@@ -72,12 +73,57 @@ pub(crate) struct State {
     fakes: Mutex<Fakes>,
 }
 
+/// The environment variable that turns 1Password fills on. Without it, or with any value but `1` or
+/// `true`, the whole feature is off: the page is told fills are unavailable, every fill and picker
+/// command refuses, the helper is never started and the menus carry no 1Password entry.
+pub(crate) const ENABLE_ENV: &str = "OPENBOT_DESKTOP_ONEPASSWORD";
+
+/// Whether `value`, the variable's value, turns fills on. The same spellings `COPILOTKIT_TELEMETRY_DISABLED`
+/// takes, in any case.
+fn turned_on(value: Option<std::ffi::OsString>) -> bool {
+    value
+        .and_then(|value| value.into_string().ok())
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+/// Whether 1Password fills are turned on for this run. The one place `ENABLE_ENV` is read, when
+/// first asked (`start` asks at launch) and kept for the run: turning it on or off takes a relaunch.
+/// A test puts its own answer in `Fakes`; without one, a test build reads the environment as any
+/// other.
+pub(crate) fn enabled<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    #[cfg(test)]
+    if let Some(on) = fakes(app).enabled {
+        return on;
+    }
+    *app.state::<crate::Shell>()
+        .onepassword
+        .enabled
+        .get_or_init(|| {
+            let on = turned_on(std::env::var_os(ENABLE_ENV));
+            log::info!(
+                "[1password] fills are {} ({ENABLE_ENV}).",
+                if on { "on" } else { "off" }
+            );
+            on
+        })
+}
+
 /// The menu item that lifts a pause: Allow 1Password Fills Again.
 pub(crate) const RESUME_FILLS: &str = "allow-onepassword-fills";
 
 /// The menu's entry for 1Password while fills are paused, and nothing otherwise.
 pub(crate) fn fill_menu_entry(paused: bool) -> Option<(&'static str, &'static str)> {
     paused.then_some((RESUME_FILLS, "Allow 1Password Fills Again"))
+}
+
+/// The same for the app's own menus: nothing at all while fills are turned off.
+pub(crate) fn resume_menu_entry<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<(&'static str, &'static str)> {
+    if !enabled(app) {
+        return None;
+    }
+    fill_menu_entry(gate(app).is_paused())
 }
 
 /// How the 1Password code asks for the menus to be rebuilt. The app's own rebuilds them now
@@ -154,6 +200,9 @@ pub(crate) fn gate<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<FillGate
 /// Called once from `setup`: takes the gate through `gate(app)`, so a saved pause holds from the
 /// first moment, and rebuilds the menus when that pause ends by itself.
 pub(crate) fn start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if !enabled(app) {
+        return;
+    }
     if let Some(d) = gate(app).pause_remaining() {
         menu_refresh(app).after(d);
     }
@@ -1117,6 +1166,8 @@ pub(crate) struct Fakes {
     pub(crate) vault: Option<Arc<dyn OnePassword>>,
     pub(crate) server: Option<Arc<dyn SignInServer>>,
     pub(crate) ui: Option<Arc<dyn FillUi>>,
+    /// Whether fills are turned on (`enabled`). None reads the environment, as a release does.
+    pub(crate) enabled: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1156,6 +1207,9 @@ fn vault<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<Arc<dyn OnePass
 
 /// Whether this desktop can fill from 1Password. Never starts the helper or asks 1Password.
 pub(crate) fn available_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Available {
+    if !enabled(app) {
+        return Available { available: false };
+    }
     #[cfg(test)]
     if let Some(vault) = fakes(app).vault {
         return Available {
@@ -1175,12 +1229,13 @@ pub(crate) fn available_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Ava
 pub(crate) enum OpenBot {
     /// The one on this computer.
     Here,
-    /// Connected, with the live sign-in of the OpenBot the window shows, its address, and the
-    /// organization on record (None: the person's own). The address is the live sign-in's, never
-    /// the one on record, which can differ while the app moves between OpenBots.
+    /// Connected, with the live sign-in of the OpenBot the window shows (this app's own token, or
+    /// the window's session cookie), its address, and the organization on record (None: the
+    /// person's own). The address is the live sign-in's, never the one on record, which can differ
+    /// while the app moves between OpenBots.
     Connected {
         address: String,
-        session: Arc<openbot_desktop_lib::connected::sign_in::Session>,
+        signed_in: crate::desktop_connected::SignedInNow,
         organization: Option<String>,
     },
     /// Connected on record, but with no live sign-in: nothing can be asked of it.
@@ -1193,8 +1248,8 @@ impl OpenBot {
         if !crate::desktop_connected::is_connected(app) {
             return Self::Here;
         }
-        match crate::desktop_connected::live_session(app) {
-            Some(session) => {
+        match crate::desktop_connected::signed_in_now(app) {
+            Some((address, signed_in)) => {
                 // The organization on record belongs to the address on record. While the app
                 // moves between OpenBots, that can be another OpenBot than the live one: its
                 // organization is then not this one's, and the person's own is used.
@@ -1202,10 +1257,10 @@ impl OpenBot {
                 let organization = chosen
                     .organization_id
                     .clone()
-                    .filter(|_| chosen.connected_to() == Some(session.address()));
+                    .filter(|_| chosen.connected_to() == Some(address.as_str()));
                 Self::Connected {
-                    address: session.address().to_owned(),
-                    session,
+                    address,
+                    signed_in,
                     organization,
                 }
             }
@@ -1256,11 +1311,12 @@ impl OpenBot {
             }
             Self::Connected {
                 address,
-                session,
+                signed_in,
                 organization,
             } => {
-                // Every call's deadline also ends the sign-in's token refresh (`SignedIn`).
-                let credentials = Box::new(SignedIn(session.clone()));
+                // Every call's deadline also ends the sign-in's token refresh (`SignedIn`). The
+                // window's cookie has none: it is read from the window's store at each call.
+                let credentials = signed_in.credentials();
                 // Listing the organizations has the read budget, as every other sign-in call
                 // does (D10): the fill holds the gate and the page's promise until it returns.
                 // The open comes before the fill knows its own deadline, so the budget is all,
@@ -1280,12 +1336,7 @@ impl OpenBot {
                     // A sign-in the OpenBot has ended (before, or while asking which
                     // organizations the person has) has no token left to give: the person signs
                     // in again, which trying again cannot do.
-                    let ended = matches!(
-                        session
-                            .access_by(Some(until))
-                            .map_err(CredentialFailure::of_sign_in),
-                        Err(CredentialFailure::NoCredential(_))
-                    );
+                    let ended = signed_in.ended_by(until);
                     if ended {
                         log::warn!(
                             "[1password] couldn't open {host}: the sign-in there has ended: {detail}"
@@ -1410,6 +1461,9 @@ pub(crate) async fn fill_now<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     request_id: String,
 ) -> Result<Filled, String> {
+    if !enabled(&app) {
+        return Err(Refusal::Unavailable.said());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let gate = gate(&app);
         let was_paused = gate.is_paused();
@@ -1434,11 +1488,13 @@ pub(crate) async fn fill_now<R: tauri::Runtime>(
 /// Every picker command answers only the picker window, from the app's own local page: a remote
 /// origin cannot reach an app command at all, and no other window of this app may answer a fill.
 fn from_picker<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(), String> {
-    if window.label() == PICKER {
-        Ok(())
-    } else {
-        Err("Only OpenBot Desktop's 1Password window may ask this.".into())
+    if window.label() != PICKER {
+        return Err("Only OpenBot Desktop's 1Password window may ask this.".into());
     }
+    if !enabled(window.app_handle()) {
+        return Err(Refusal::Unavailable.said());
+    }
+    Ok(())
 }
 
 /// What the picker window shows now. Asked once when its page loads (twice in development, where
@@ -1594,6 +1650,7 @@ mod tests {
                 mode: choice::Mode::Connected,
                 address: Some("https://openbot.example.com".into()),
                 organization_id: Some("org_a".into()),
+                window: None,
             },
         )
         .unwrap();
@@ -1615,6 +1672,7 @@ mod tests {
                 mode: choice::Mode::Local,
                 address: Some("https://openbot.example.com".into()),
                 organization_id: Some("org_a".into()),
+                window: None,
             },
         )
         .unwrap();
@@ -1798,6 +1856,54 @@ mod tests {
         }
     }
 
+    /// Fills turned on for `app`, as the environment variable would.
+    fn turn_on(app: &tauri::App<tauri::test::MockRuntime>) {
+        use_fakes_for_test(
+            app.handle(),
+            Fakes {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Only `1` and `true` (any case, spaces around) turn fills on; unset, empty and every other
+    /// value leave them off.
+    #[test]
+    fn only_one_or_true_turns_fills_on() {
+        let value = |v: &str| Some(std::ffi::OsString::from(v));
+        for on in ["1", "true", "TRUE", "True", " 1 ", "true\n"] {
+            assert!(turned_on(value(on)), "{on:?}");
+        }
+        for off in ["", "0", "false", "yes", "on", "2", "truee"] {
+            assert!(!turned_on(value(off)), "{off:?}");
+        }
+        assert!(!turned_on(None));
+    }
+
+    /// With fills off, nothing creates the helper and a saved pause is not loaded or shown.
+    #[test]
+    fn with_fills_off_the_helper_is_never_created() {
+        let app = app();
+        use_fakes_for_test(
+            app.handle(),
+            Fakes {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        start(app.handle());
+        assert_eq!(available_now(app.handle()), Available { available: false });
+        assert_eq!(
+            tauri::async_runtime::block_on(fill_now(app.handle().clone(), "r1".into())).map(|_| ()),
+            Err(Refusal::Unavailable.said())
+        );
+        let onepassword = &app.state::<Shell>().onepassword;
+        assert!(onepassword.helper.get().is_none(), "the helper was created");
+        assert!(onepassword.gate.get().is_none(), "the gate was loaded");
+        assert_eq!(resume_menu_entry(app.handle()), None);
+    }
+
     /// The fill that pauses every fill asks for the menus now, and again when the pause ends by
     /// itself (60 minutes on the gate's own clock); fills before it and a fill refused as paused
     /// ask for nothing.
@@ -1819,6 +1925,7 @@ mod tests {
                 vault: Some(Arc::new(NeverAsked)),
                 server: Some(Arc::new(PendingServer)),
                 ui: Some(Arc::new(Cancels)),
+                enabled: Some(true),
             },
         );
         let fill = |id: &str| {
@@ -1896,6 +2003,7 @@ mod tests {
                 vault: Some(Arc::new(Panics)),
                 server: Some(Arc::new(PendingServer)),
                 ui: Some(Arc::new(Continues)),
+                enabled: Some(true),
             },
         );
         for id in ["r1", "r2", "r3"] {
@@ -1920,6 +2028,7 @@ mod tests {
         pause(&Arc::new(FillGate::load(file.clone(), move || earlier)));
 
         let app = app();
+        turn_on(&app);
         let loaded = Arc::new(FillGate::load(file, move || at));
         assert!(app.state::<Shell>().onepassword.gate.set(loaded).is_ok());
         let refreshes = record_refreshes(&app);
@@ -1927,6 +2036,7 @@ mod tests {
         assert_eq!(refreshes.calls(), ["after 2400s"]);
 
         let app = self::app();
+        turn_on(&app);
         let unpaused_folder = config_folder("onepassword-gate-saved-unpaused");
         let unpaused = unpaused_folder.join(GATE_FILE);
         let loaded = Arc::new(FillGate::load(unpaused, move || at));

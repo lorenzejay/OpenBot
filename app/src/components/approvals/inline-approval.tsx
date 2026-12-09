@@ -1,9 +1,10 @@
 import { useCopilotChatConfiguration } from "@copilotkit/react-core/v2";
 import { offersStandingRule } from "@openbot/shared/standing-rule";
-import { approvalPhrase } from "@openbot/shared/tool-name";
+import { approvalPhrase, isAppToolAction } from "@openbot/shared/tool-name";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { type ReactNode, useState } from "react";
+import { ActionDetails } from "@/components/approvals/action-details";
 import { ShareText, shareOf } from "@/components/approvals/share-details";
 import { ToolLine } from "@/components/channels/tool-line";
 import { DecisionCard } from "@/components/decisions/decision-card";
@@ -16,9 +17,10 @@ import { settingsApprovalBodyFor } from "@/components/settings-tools/settings-to
 import {
   type ApprovalDecision,
   type ApprovalRequest,
-  approvalInboxOptions,
+  approvalQueueOptions,
   conversationApprovalsQueryOptions,
   decideApproval,
+  markDecided,
 } from "@/lib/approvals";
 import { noteAnswered } from "@/lib/computers/activity";
 import { failureSaid } from "@/lib/load-failure";
@@ -79,13 +81,13 @@ const CHOICE_WORDS: Record<
  * The requests a conversation's cards and answered lines are drawn from: the inbox, and the
  * conversation's own list.
  *
- * The inbox is read again every few seconds, so a decision made on the Approvals page shows here
- * too, but it keeps only the person's last hundred, across every conversation. In an older
+ * The inbox is read again when the server says it changed, so a decision made on the Approvals page
+ * shows here too, but it keeps only the person's last hundred, across every conversation. In an older
  * conversation those were all elsewhere and its answered lines never showed. The conversation's own
  * list reaches back past them. Where both hold a request, the inbox's copy is the newer.
  */
 function useRequestsHere(): ApprovalRequest[] {
-  const inbox = useQuery(approvalInboxOptions());
+  const inbox = useQuery(approvalQueueOptions());
   // The conversation this is drawn in, where it is drawn in one.
   const threadId = useCopilotChatConfiguration()?.threadId;
   const here = useQuery({
@@ -119,11 +121,15 @@ export function InlineApproval({
   const decision = useMutation({
     mutationFn: (choice: ApprovalDecision) =>
       decideApproval(request?.id ?? "", choice),
-    onSuccess: (_, choice) => {
+    /*
+     * Answered once the server says so, and not a refetch later: the server's answer goes into the
+     * lists the card is drawn from, and they are read again behind the screen.
+     */
+    onSuccess: (answer, choice) => {
       setAnswered(choice);
       // Answered here, so the step's entry in Activity says when, even on a page opened after it was asked.
       if (toolCallId) noteAnswered(toolCallId);
-      return cache.invalidateQueries({ queryKey: ["approvals"] });
+      if (request) markDecided(cache, request.id, answer);
     },
   });
   const request = toolCallId
@@ -219,6 +225,8 @@ export function InlineApproval({
                 </div>
               ) : share?.text || share?.files.length ? (
                 <ShareText files={share.files} text={share.text} />
+              ) : isAppToolAction(request.action) ? (
+                <ActionDetails args={request.action.args} />
               ) : null}
             </DecisionCard>
           </motion.section>
@@ -270,7 +278,7 @@ export function InlineApproval({
  * the sheet draws them too. The same card, from the same inbox, so answering either answers both.
  */
 export function ConversationApprovals({ threadId }: { threadId: string }) {
-  const inbox = useQuery(approvalInboxOptions());
+  const inbox = useQuery(approvalQueueOptions());
   const ids = (inbox.data?.requests ?? []).flatMap((request) =>
     request.status === "pending" &&
     request.action.threadId === threadId &&

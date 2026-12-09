@@ -119,6 +119,35 @@ export function thisMachineOnly(
   };
 }
 
+/**
+ * An idle connection is closed by the client, never by this server.
+ *
+ * Node's http.Agent with keepAlive (Playwright's request context, most Node clients) keeps an idle
+ * connection until the server closes it: without a timeout of its own it ignores the server's
+ * `Keep-Alive: timeout=` hint. Vite's server, under bun, closed a connection 6 s after its last
+ * answer (keepAliveTimeout 5 s and bun's 1 s buffer), so a request sent on it about 6 s after the
+ * one before raced the close and died with `socket hang up` or `read ECONNRESET`, never reaching the
+ * server. Whatever timeout the server picks, a client that waits that long meets the same race; only
+ * none is safe, and a browser closes its own idle connections. 0 is "never", under Node and under bun.
+ * tests/dev-server-keep-alive.test.ts holds it on a real connection.
+ */
+export function clientClosesIdleConnections(): Plugin {
+  const keepOpen = (httpServer: object | null) => {
+    if (httpServer && "keepAliveTimeout" in httpServer) {
+      httpServer.keepAliveTimeout = 0;
+    }
+  };
+  return {
+    name: "openbot-client-closes-idle-connections",
+    configureServer(server) {
+      keepOpen(server.httpServer);
+    },
+    configurePreviewServer(server) {
+      keepOpen(server.httpServer);
+    },
+  };
+}
+
 const serving = {
   // Both loopbacks, which is what `::` gets you: Node opens a dual-stack socket, so 127.0.0.1 and
   // ::1 both answer. Left to itself Vite binds whichever one this runtime resolves `localhost`
@@ -185,7 +214,122 @@ function routeComponentSplitPath(id: string): string | undefined {
   return filePath.slice(routesIndex + routesMarker.length);
 }
 
-export function selectOpenBotManualChunk(id: string): string | undefined {
+/** The module that makes the Trusted Types policies (src/lib/trusted-types.ts). */
+function isTrustedTypesModule(id: string): boolean {
+  return normalizedModuleId(id)
+    .split("?")[0]
+    .endsWith("/src/lib/trusted-types.ts");
+}
+
+const OWN_ZOD_SETTINGS = "export const globalConfig = {};";
+
+/*
+ * ONE ZOD SETTING FOR EVERY COPY OF ZOD. Zod 4.4 and later keep their settings in one object on
+ * `globalThis` (`__zod_globalConfig`), so the `jitless` src/lib/trusted-types.ts sets holds for each
+ * of them. An older copy keeps settings of its own: the `zod/v4` inside Zod 3.25, which AG-UI's core
+ * (under CopilotKit) uses, could not be told, and asked to compile code the first time it made a
+ * schema, a Trusted Types violation on every page load. In the build its settings are made the
+ * shared object, as Zod itself later made them (colinhacks/zod#5889). A copy that already shares
+ * them is left as it is.
+ */
+export function shareZodSettings(code: string, id: string): string | null {
+  const file = normalizedModuleId(id).split("?")[0];
+  if (
+    !file.endsWith("/zod/v4/core/core.js") ||
+    !code.includes(OWN_ZOD_SETTINGS)
+  )
+    return null;
+  return code.replace(
+    OWN_ZOD_SETTINGS,
+    "export const globalConfig = (globalThis.__zod_globalConfig ??= {});",
+  );
+}
+
+function sharedZodSettings(): Plugin {
+  return {
+    name: "openbot-shared-zod-settings",
+    transform(code, id) {
+      const shared = shareZodSettings(code, id);
+      return shared === null ? null : { code: shared, map: null };
+    },
+  };
+}
+
+/** mdast-util-gfm-autolink-literal's email finder, a lookbehind Safari reads only from 16.4. */
+const LOOKBEHIND_EMAIL =
+  "/(?<=^|\\s|\\p{P}|\\p{S})([-.\\w+]+)@([-\\w]+(?:\\.[-\\w]+)+)/gu";
+
+/*
+ * NO LOOKBEHIND IN THE EMAIL LINKS OF A BOT'S WORDS. GitHub-flavoured Markdown finds an email
+ * address with a lookbehind, on every reply and document, and Safari 16.0 to 16.3 refuse it: none of
+ * them drew. In the build it finds them with src/lib/markdown-email-links.ts, the same matches
+ * without one. A release of the package without this finder is left as it is, and
+ * app/tests/older-safari-build.test.ts fails on any lookbehind it brings.
+ */
+export function lookbehindFreeEmailLinks(
+  code: string,
+  id: string,
+): string | null {
+  const file = normalizedModuleId(id).split("?")[0];
+  if (
+    !file.endsWith("/mdast-util-gfm-autolink-literal/lib/index.js") ||
+    !code.includes(LOOKBEHIND_EMAIL)
+  )
+    return null;
+  const finder = normalizedModuleId(
+    path.resolve(__dirname, "src/lib/markdown-email-links.ts"),
+  );
+  return `import { emailAfterBoundary } from ${JSON.stringify(finder)};\n${code.replace(
+    LOOKBEHIND_EMAIL,
+    "emailAfterBoundary()",
+  )}`;
+}
+
+function lookbehindFreeMarkdown(): Plugin {
+  return {
+    name: "openbot-lookbehind-free-markdown",
+    transform(code, id) {
+      const changed = lookbehindFreeEmailLinks(code, id);
+      return changed === null ? null : { code: changed, map: null };
+    },
+  };
+}
+
+/** Vite's own modules, which it puts ahead of everything in a module that loads another. */
+function isViteHelper(id: string): boolean {
+  return (
+    id.includes("vite/preload-helper") ||
+    id.includes("vite/modulepreload-polyfill")
+  );
+}
+
+/*
+ * TRUSTED TYPES' POLICIES RUN BEFORE ANY OTHER CODE. A chunk an entry imports runs before the entry's
+ * own code, so `main.tsx` importing src/lib/trusted-types.ts first is not enough by itself. Left in the
+ * entry chunk, it ran after the chunk both pages share, whose Zod schemas asked to compile code before
+ * the policies or Zod's `jitless` existed: a Trusted Types violation on every page load. Vite also
+ * puts its preload helper and modulepreload polyfill ahead of the entry's own first import, and they
+ * sat in that shared chunk too, which made it the entry's first import.
+ *
+ * So src/lib/trusted-types.ts goes in a chunk of its own with what it imports (DOMPurify) and Vite's
+ * two helpers. The chunk imports nothing; the entry imports it first; and every chunk that loads
+ * another imports it for the helper, so it has run before any of them. The print page loads it for
+ * the helper too, which only makes policies a page without Trusted Types never asks for.
+ * app/tests/trusted-types-build.test.ts holds the built app to it.
+ */
+const TRUSTED_TYPES_CHUNK = "trusted-types";
+
+export function selectOpenBotManualChunk(
+  id: string,
+  meta?: {
+    getModuleInfo: (
+      moduleId: string,
+    ) => { importers: readonly string[] } | null;
+  },
+): string | undefined {
+  if (isTrustedTypesModule(id) || isViteHelper(id)) return TRUSTED_TYPES_CHUNK;
+  if (meta?.getModuleInfo(id)?.importers.some(isTrustedTypesModule))
+    return TRUSTED_TYPES_CHUNK;
   const routePath = routeComponentSplitPath(id);
   if (!routePath) {
     return undefined;
@@ -220,9 +364,22 @@ export const routeBuildRollupOutputOptions = {
   manualChunks: selectOpenBotManualChunk,
 };
 
+/*
+ * The pages the build writes. `index.html` is the app. `artifact-print.html` is the page the export
+ * worker draws one artifact with, for a PDF, PNG or SVG (src/artifact-print/contract.ts): it loads
+ * from the built files alone and makes no request. It imports no route, so the route chunks chosen
+ * above stay as they were; modules both pages use (the gallery, the Markdown renderer) go in chunks
+ * the bundler shares between them.
+ */
+export const buildPages = {
+  main: path.resolve(__dirname, "index.html"),
+  "artifact-print": path.resolve(__dirname, "artifact-print.html"),
+};
+
 export default defineConfig({
   plugins: [
     thisMachineOnly(loadEnv("", path.resolve(__dirname, ".."), "")),
+    clientClosesIdleConnections(),
     announceServerPort(apiPort.port),
     tanstackRouter({
       autoCodeSplitting: true,
@@ -230,6 +387,8 @@ export default defineConfig({
     }),
     react(),
     tailwindcss(),
+    sharedZodSettings(),
+    lookbehindFreeMarkdown(),
   ],
   resolve: {
     alias: {
@@ -249,7 +408,15 @@ export default defineConfig({
   server: serving,
   preview: serving,
   build: {
+    /*
+     * The oldest browsers OpenBot works in: Safari 16.0 (and OpenBot Desktop's window, which draws
+     * with the Mac's own Safari), Chrome and Edge 107, Firefox 104. Vite's own default, written out
+     * so the promise is ours: code
+     * that needs a newer browser fails app/tests/older-safari-build.test.ts rather than a person.
+     */
+    target: ["chrome107", "edge107", "firefox104", "safari16"],
     rollupOptions: {
+      input: buildPages,
       output: routeBuildRollupOutputOptions,
     },
   },

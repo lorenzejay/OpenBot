@@ -5,7 +5,7 @@
  * `bun run tokens:generate` rather than approximated, so the
  * window someone sets up in looks like the product it turns into: Figtree, OpenBot's lavender frame
  * with a white card on it, its near-black primary button, its periwinkle focus ring, its 10px radius
- * and its type scale (on a 15px base, as the app sets text). The app's shadcn names are kept as
+ * and its type scale (Tailwind's, in whole pixels, as the app's). The app's shadcn names are kept as
  * written (`--background`, `--card`, `--muted-foreground`, ...) and the names these screens were
  * first written against are mapped onto them below, so every rule still reads one vocabulary.
  *
@@ -22,20 +22,20 @@
    * (and here the whole ground) shares.
    */
   /* tokens/src/scheme.ts, light: background foreground card primary primary-foreground secondary muted muted-foreground destructive success border input ring sidebar sidebar-accent (bun run tokens:generate) */
-  --background: oklch(0.983 0.003 247.9);
-  --foreground: oklch(0.108 0.042 264.7);
+  --background: oklch(0.985 0 0);
+  --foreground: oklch(0.179 0.02 252.2);
   --card: oklch(1 0 0);
-  --primary: oklch(0.108 0.042 264.7);
+  --primary: oklch(0.179 0.02 252.2);
   --primary-foreground: oklch(1 0 0);
-  --secondary: oklch(0.956 0.009 250.2);
-  --muted: oklch(0.956 0.009 250.2);
-  --muted-foreground: oklch(0.506 0.045 257.4);
-  --destructive: oklch(0.504 0.178 22.9);
-  --success: oklch(0.514 0.1 167.2);
-  --border: oklch(0.108 0.042 264.7 / 20%);
-  --input: oklch(0.108 0.042 264.7 / 20%);
-  --ring: oklch(0.644 0.167 276.1);
-  --sidebar: oklch(0.948 0.01 251.8);
+  --secondary: oklch(0.962 0.011 252.1);
+  --muted: oklch(0.936 0.009 264.5);
+  --muted-foreground: oklch(0.46 0.014 248.1);
+  --destructive: oklch(0.46 0.173 22.6);
+  --success: oklch(0.461 0.0903 168.6);
+  --border: oklch(0.928 0.001 252);
+  --input: oklch(0.928 0.001 252);
+  --ring: oklch(0.607 0.09 271.7);
+  --sidebar: oklch(0.936 0.009 264.5);
   --sidebar-accent: oklch(0.832 0.085 281.4 / 30%);
   /* end of tokens/src/scheme.ts */
   --radius: 0.625rem;
@@ -46,13 +46,13 @@
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) * 1.4);
 
-  /* OpenBot's type scale: Tailwind's sizes times 15/16 (theme.css `@theme`). */
-  --text-xs: 0.703125rem; /* 11.25px */
-  --text-sm: 0.8203125rem; /* 13.125px */
-  --text-base: 0.9375rem; /* 15px */
-  --text-lg: 1.0546875rem; /* 16.875px */
-  --text-2xl: 1.40625rem; /* 22.5px */
-  --text-3xl: 1.7578125rem; /* 28.125px */
+  /* OpenBot's type scale: Tailwind's own, in whole pixels, as the app's (theme.css). */
+  --text-xs: 0.75rem; /* 12px */
+  --text-sm: 0.875rem; /* 14px */
+  --text-base: 1rem; /* 16px */
+  --text-lg: 1.125rem; /* 18px */
+  --text-2xl: 1.5rem; /* 24px */
+  --text-3xl: 1.875rem; /* 30px */
 
   /* Tailwind's shadows, which the app's cards and popovers use. */
   --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.05);
@@ -621,6 +621,116 @@ button.text-link:hover:not(:disabled) {
 .field input:disabled {
   opacity: 0.5;
   background: var(--muted);
+}
+
+/*
+ * The app's `InputGroup`, for the API key fields (`KeyInput`): the group draws the field's border,
+ * ground and focus ring, as `.field input` does, and the input inside it is bare, its end padding
+ * InputGroup's `pr-1.5` before the addon. The addon at the inline end holds the app's ghost
+ * `icon-xs` `InputGroupButton`, which shows and hides the key.
+ */
+.field .input-group {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  border-radius: var(--r-card);
+  border: 1px solid var(--input);
+  background: var(--card);
+  transition:
+    border-color 150ms ease-out,
+    box-shadow 150ms ease-out;
+}
+
+.field .input-group:has(> input:focus-visible) {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px var(--lilac-30);
+}
+
+.field .input-group:has(> input:disabled) {
+  opacity: 0.5;
+  background: var(--muted);
+}
+
+.field .input-group > input {
+  flex: 1;
+  align-self: stretch;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.field .input-group > input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.field .input-group > input:disabled {
+  opacity: 1;
+  background: transparent;
+}
+
+.field .input-group:has(> .input-group-addon[data-align="inline-end"]) > input {
+  padding-right: 0.375rem;
+}
+
+/* WebView2 draws Edge's own eye inside a password field: one eye only, the addon's. */
+.field .input-group > input::-ms-reveal {
+  display: none;
+}
+
+.input-group-addon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding-block: 0.375rem;
+  color: var(--muted-foreground);
+  user-select: none;
+}
+
+.input-group-addon[data-align="inline-end"] {
+  order: 1;
+  padding-right: 0.5rem;
+}
+
+/*
+ * InputGroup's `pr-2` and `mr-[-0.3rem]` for an addon holding a button, as one padding: the button
+ * lands where InputGroup puts it, and the addon's box stays inside the field. As a negative margin
+ * it stuck out past the field's edge and gave the step's body a sideways scroll.
+ */
+.input-group-addon[data-align="inline-end"]:has(> button) {
+  padding-right: calc(0.5rem - 0.3rem);
+}
+
+/* The app's `ghost` button at InputGroupButton's `icon-xs`: 24px, its icon 16px. */
+button.input-group-button {
+  flex: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  min-height: 0;
+  padding: 0;
+  gap: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+button.input-group-button:hover:not(:disabled) {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.input-group-button svg {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
 }
 
 /* The list of choices. Rows, not a grid of same-size cards. */
@@ -2407,20 +2517,20 @@ main > .sheet:has(.journey.handing-off) .self-contained-why {
 @media (prefers-color-scheme: dark) {
   :root {
     /* tokens/src/scheme.ts, dark: background foreground card primary primary-foreground secondary muted muted-foreground destructive success border input ring sidebar sidebar-accent (bun run tokens:generate) */
-    --background: oklch(0.182 0.017 252);
-    --foreground: oklch(0.956 0.004 252);
-    --card: oklch(0.212 0.017 252);
-    --primary: oklch(0.956 0.004 252);
-    --primary-foreground: oklch(0.108 0.017 252);
-    --secondary: oklch(0.253 0.017 252);
-    --muted: oklch(0.253 0.017 252);
-    --muted-foreground: oklch(0.69 0.016 252);
-    --destructive: oklch(0.792 0.121 16.4);
-    --success: oklch(0.832 0.13 170.1);
-    --border: oklch(0.956 0.004 252 / 16%);
-    --input: oklch(0.956 0.004 252 / 16%);
-    --ring: oklch(0.713 0.151 277.7);
-    --sidebar: oklch(0.156 0.017 252);
+    --background: oklch(0.179 0.02 252.2);
+    --foreground: oklch(0.962 0.011 252.1);
+    --card: oklch(0.206 0.019 252.1);
+    --primary: oklch(0.962 0.011 252.1);
+    --primary-foreground: oklch(0.179 0.02 252.2);
+    --secondary: oklch(0.253 0.016 252.4);
+    --muted: oklch(0.33 0.015 252.3);
+    --muted-foreground: oklch(0.719 0.012 252.1);
+    --destructive: oklch(0.829 0.092 13.4);
+    --success: oklch(0.782 0.1307 173);
+    --border: oklch(0.314 0.017 251.8);
+    --input: oklch(0.314 0.017 251.8);
+    --ring: oklch(0.607 0.09 271.7);
+    --sidebar: oklch(0.113 0.011 251.8);
     --sidebar-accent: oklch(0.832 0.085 281.4 / 12%);
     /* end of tokens/src/scheme.ts */
 
@@ -2444,7 +2554,8 @@ main > .sheet:has(.journey.handing-off) .self-contained-why {
     background: color-mix(in srgb, var(--input) 50%, transparent);
   }
 
-  .field input {
+  .field input,
+  .field .input-group {
     background: color-mix(in srgb, var(--input) 30%, transparent);
   }
 

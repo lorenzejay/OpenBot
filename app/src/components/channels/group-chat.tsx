@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import {
+  ANSWER_PROMPT,
   QuestionNotice,
   type WaitingQuestion,
 } from "@/components/approvals/question-notice";
@@ -14,9 +15,9 @@ import {
 } from "@/components/ui/message";
 import { agentListQueryOptions } from "@/lib/agents/queries";
 import {
-  type ApprovalInboxData,
+  type ApprovalQueueData,
   answerPersonQuestionMutationOptions,
-  approvalInboxOptions,
+  approvalQueueOptions,
 } from "@/lib/approvals";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import {
@@ -24,6 +25,7 @@ import {
   type GroupMessage,
   groupKeys,
   groupQueryOptions,
+  loadOlderGroupLinesMutationOptions,
   sendGroupMessageMutationOptions,
 } from "@/lib/groups";
 import { failureSaid, loadFailure } from "@/lib/load-failure";
@@ -40,6 +42,7 @@ import { ChannelAvatar } from "./avatar";
 import { RestoringTranscript } from "./chat-transcript";
 import { Composer, toAgentOptions } from "./composer";
 import { ComposerColumn, transcriptColumn } from "./conversation-columns";
+import { PictureFileCard } from "./generated-image-card";
 import { SentFileCard } from "./sent-file-card";
 import { TeamBotConsentCard } from "./team-bot-consent";
 
@@ -56,6 +59,9 @@ import { TeamBotConsentCard } from "./team-bot-consent";
  * unless they address another Bot. The server puts the answer in the transcript and runs the Bot
  * that asked on it (`approvals/questions.ts`).
  */
+/** How near the top, in pixels, the reader gets before the older page of lines is read. */
+export const OLDER_LINES_MARGIN_PX = 800;
+
 export function GroupChat({ channelId }: { channelId: string }) {
   const queryClient = useQueryClient();
   const group = useQuery(groupQueryOptions(channelId));
@@ -72,12 +78,36 @@ export function GroupChat({ channelId }: { channelId: string }) {
       person.name || person.email,
     ]),
   );
-  const messages = group.data?.messages ?? [];
-  const working = messages.some(
+  /*
+   * THE MESSAGE BEING SENT IS DRAWN AT ONCE, with "Thinking" under it: the send writes it into the
+   * transcript as it starts (`sendGroupMessageMutationOptions`). And from the send's own words while
+   * it goes, too, so a read of the transcript that lands before the server has taken it (the page
+   * reads it every second and a half while a turn is owed) can't take the line away again. Under the
+   * id the server stores it under, so the line read back takes its place without a move. A send that
+   * fails is not drawn: its words go back in the box, with why above it.
+   */
+  const sending = send.isPending ? send.variables : undefined;
+  const read = group.data?.messages ?? [];
+  const messages: GroupMessage[] =
+    sending && !read.some((message) => message.id === sending.id)
+      ? [
+          ...read,
+          {
+            id: sending.id,
+            channelId,
+            ownerUserId: me?.id ?? "",
+            agentId: null,
+            text: sending.text,
+            status: "completed",
+            createdAt: new Date().toISOString(),
+          },
+        ]
+      : read;
+  const working = read.some(
     (message) => message.status === "running" || message.status === "queued",
   );
 
-  const inbox = useQuery(approvalInboxOptions());
+  const inbox = useQuery(approvalQueueOptions());
   const question = groupQuestion(inbox.data, channelId);
   // The Bot whose conversation it is: for a hand-off, the one that handed the work on.
   const askerId = question?.conversationBotId ?? question?.botId;
@@ -93,14 +123,15 @@ export function GroupChat({ channelId }: { channelId: string }) {
     });
   };
   /*
-   * The inbox is read every 10 s, and a Bot that asks ends its turn on the question. Read again the
-   * moment the Bots stop, so the question is above the composer when the reply that asks it is.
+   * The inbox is read again on the server's word that it changed, and a Bot that asks ends its turn
+   * on the question. Read again the moment the Bots stop too, so the question is above the composer
+   * when the reply that asks it is, whichever arrives first.
    */
   const wasWorking = useRef(working);
   useEffect(() => {
     if (wasWorking.current && !working)
       void queryClient.invalidateQueries({
-        queryKey: approvalInboxOptions().queryKey,
+        queryKey: approvalQueueOptions().queryKey,
       });
     wasWorking.current = working;
   }, [working, queryClient]);
@@ -120,6 +151,64 @@ export function GroupChat({ channelId }: { channelId: string }) {
   const newest = messages.at(-1);
   const newestIsMine = newest !== undefined && newest.ownerUserId === me?.id;
   const lastKey = `${messages.length}:${newest?.status ?? ""}`;
+  /*
+   * OLDER LINES AS THE PERSON SCROLLS BACK. A group opens with its newest page (`GROUP_PAGE`); near
+   * the top, the page before is read and put in above, and the reader is kept on the line they were
+   * reading: the view moves down by exactly what went in above it. Also when the first page doesn't
+   * fill the view, so a short screen never shows a top with nothing to scroll to.
+   */
+  const olderLines = useMutation(
+    loadOlderGroupLinesMutationOptions(queryClient, channelId),
+  );
+  const olderCursor = group.data?.olderCursor ?? null;
+  const prepending = useRef<{ height: number; top: number } | null>(null);
+  const readOlderNearTop = () => {
+    const element = viewportRef.current;
+    if (
+      element === null ||
+      olderCursor === null ||
+      olderLines.isPending ||
+      olderLines.isError ||
+      element.scrollTop >= OLDER_LINES_MARGIN_PX
+    )
+      return;
+    prepending.current = {
+      height: element.scrollHeight,
+      top: element.scrollTop,
+    };
+    olderLines.mutate(undefined, {
+      // Once the page is drawn, or there was none to draw: nothing is held in place after that.
+      onSettled: () =>
+        requestAnimationFrame(() => {
+          prepending.current = null;
+        }),
+    });
+  };
+  const readOlderRef = useRef(readOlderNearTop);
+  readOlderRef.current = readOlderNearTop;
+  const oldestId = messages[0]?.id;
+  useLayoutEffect(() => {
+    const element = viewportRef.current;
+    const before = prepending.current;
+    if (element === null || before === null || oldestId === undefined) return;
+    prepending.current = null;
+    element.scrollTop = before.top + (element.scrollHeight - before.height);
+  }, [oldestId]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs after each page lands, which is a change of `oldestId`.
+  useEffect(() => {
+    /*
+     * After each page lands (or the first), only a view the lines don't fill yet reads the next one
+     * by itself; otherwise it is the reader scrolling back that asks. Asked on every landing, a group
+     * opening while its replies were still being laid out read three pages it never showed.
+     */
+    const element = viewportRef.current;
+    if (
+      !olderLines.isPending &&
+      element !== null &&
+      element.scrollHeight <= element.clientHeight + OLDER_LINES_MARGIN_PX
+    )
+      readOlderRef.current();
+  }, [oldestId, olderLines.isPending]);
   useLayoutEffect(() => {
     const element = viewportRef.current;
     if (element === null || lastKey === "0:") return;
@@ -175,6 +264,17 @@ export function GroupChat({ channelId }: { channelId: string }) {
         className="min-h-0 flex-1 scrollbar-thin scrollbar-gutter-stable overflow-y-auto"
         onScroll={(event) => {
           atBottom.current = isNearBottom(event.currentTarget);
+          /*
+           * While a page is on its way, where the reader is now is what is held when it lands: a
+           * scroll carries on after the read began (WebKit keeps a wheel's going), and the place
+           * taken then put the reader most of a screen away from where they had come to rest.
+           */
+          if (prepending.current && olderLines.isPending)
+            prepending.current = {
+              height: event.currentTarget.scrollHeight,
+              top: event.currentTarget.scrollTop,
+            };
+          readOlderNearTop();
         }}
         ref={viewportRef}
       >
@@ -186,7 +286,46 @@ export function GroupChat({ channelId }: { channelId: string }) {
           className={cn("flex flex-col gap-5 py-6", transcriptColumn)}
           data-transcript-column
         >
-          {messages.length === 0 ? (
+          {olderCursor !== null ? (
+            <div
+              className="flex h-8 items-center justify-center gap-1 text-muted-foreground text-sm"
+              data-older-messages={
+                olderLines.isError
+                  ? "failed"
+                  : olderLines.isPending
+                    ? "reading"
+                    : "more"
+              }
+              role="status"
+            >
+              {olderLines.isError ? (
+                <>
+                  <span>Couldn’t load earlier messages.</span>
+                  <Button
+                    onClick={() => {
+                      olderLines.reset();
+                      const element = viewportRef.current;
+                      if (element)
+                        prepending.current = {
+                          height: element.scrollHeight,
+                          top: element.scrollTop,
+                        };
+                      olderLines.mutate();
+                    }}
+                    size="sm"
+                    variant="ghost"
+                  >
+                    Try again
+                  </Button>
+                </>
+              ) : olderLines.isPending ? (
+                <span className="tool-line-running">
+                  Loading earlier messages…
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {messages.length === 0 && olderCursor === null ? (
             <p className="text-sm text-muted-foreground">
               Say something to {bots.map((bot) => bot.name).join(" and ")}.
               Every Bot answers in turn; start with @Name to ask just one.
@@ -221,7 +360,7 @@ export function GroupChat({ channelId }: { channelId: string }) {
            * to a second and a half later: a first message sat alone under the box for that long,
            * and read as broken. Which Bot goes first is the server's to say, so the line names none.
            */}
-          {awaitingFirstReply(group.data) ? (
+          {sending !== undefined || awaitingFirstReply(group.data) ? (
             <p
               className="tool-line-running text-sm text-muted-foreground"
               role="status"
@@ -268,6 +407,8 @@ export function GroupChat({ channelId }: { channelId: string }) {
           pending={send.isPending || answer.isPending || working}
           autoFocus
           draftKey={`conversation:${channelId}`}
+          // While it waits, what is sent next answers it (below), and the box says so.
+          {...(question ? ANSWER_PROMPT : {})}
           onSubmit={async (draft) => {
             if (!draft.text) return;
             if (question && (!draft.agentId || draft.agentId === askerId)) {
@@ -291,7 +432,7 @@ export function GroupChat({ channelId }: { channelId: string }) {
  * thread of its own, so it is found by the conversation, not by a thread.
  */
 export function groupQuestion(
-  inbox: ApprovalInboxData | undefined,
+  inbox: ApprovalQueueData | undefined,
   channelId: string,
 ): WaitingQuestion | undefined {
   return inbox?.questions.find((question) => question.channelId === channelId);
@@ -389,7 +530,8 @@ function GroupLine({
           </p>
         ) : message.status === "failed" ? (
           <p className="text-sm text-destructive" role="alert">
-            {message.text || "This Bot couldn't answer."}
+            {message.text ||
+              "This Bot couldn't answer. Send your message again."}
           </p>
         ) : (
           <>
@@ -413,11 +555,16 @@ function GroupLine({
             {/*
              * The files the Bot sent from its computer with this reply, each as the card a
              * conversation of its own draws, under its words: the reply is all a group keeps of a
-             * turn, so without them the file was a name in the words and nothing to open.
+             * turn, so without them the file was a name in the words and nothing to open. A picture
+             * is the picture card, as a picture a Bot makes is in a conversation of its own.
              */}
-            {message.files?.map((file) => (
-              <SentFileCard file={file} key={file.attachmentId} />
-            ))}
+            {message.files?.map((file) =>
+              file.mimeType.toLowerCase().startsWith("image/") ? (
+                <PictureFileCard file={file} key={file.attachmentId} />
+              ) : (
+                <SentFileCard file={file} key={file.attachmentId} />
+              ),
+            )}
           </>
         )}
       </MessageContent>

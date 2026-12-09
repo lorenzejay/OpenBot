@@ -1,11 +1,11 @@
+import type { ReactNode } from "react";
+import { Badge, type Tone } from "@/components/gallery/frame";
 import {
+  type Icon,
   IconArrowDown,
   IconSettings,
   IconUsers,
-  type TablerIcon,
-} from "@tabler/icons-react";
-import type { ReactNode } from "react";
-import { Badge, type Tone } from "@/components/gallery/frame";
+} from "@/components/icons";
 import { cn } from "@/lib/utils";
 import { ScreenLink, type SettingsScreenLink } from "./screen-link";
 
@@ -38,6 +38,11 @@ export type SettingsChange = {
   after?: unknown;
   changes?: SettingsChangeRow[];
   affected?: string | SettingsAffected;
+  /**
+   * Which way a change to a security control moves protection, and why, for the tool's own approval
+   * body to lead with (the governance tools). Carried as the server sent it.
+   */
+  protection?: unknown;
 };
 
 /** How one person is affected by a change. */
@@ -134,6 +139,9 @@ export function settingsChangeOf(value: unknown): SettingsChange | null {
     after: change.after,
     ...(rows ? { changes: rows } : {}),
     ...(affected ? { affected } : {}),
+    ...(change.protection !== undefined
+      ? { protection: change.protection }
+      : {}),
   };
 }
 
@@ -305,7 +313,7 @@ export function SettingsChangeCard({
    * "Added", not "Changed". Each state left out keeps the shared word.
    */
   stateLabels?: Partial<Record<SettingsChangeState, string>>;
-  icon?: TablerIcon;
+  icon?: Icon;
   /** What the rows are about, drawn over them: the app a Bot's actions are in. */
   lead?: ReactNode;
   /** Null while it runs, or when it was refused before a change was worked out. */
@@ -325,7 +333,7 @@ export function SettingsChangeCard({
   return (
     <figure
       aria-busy={state === "running"}
-      className="my-2 w-full max-w-2xl overflow-hidden rounded-xl border border-border bg-card dark:border-transparent"
+      className="my-2 w-full max-w-2xl overflow-hidden rounded-xl border border-border bg-card"
       data-settings-card
       data-state={state}
     >

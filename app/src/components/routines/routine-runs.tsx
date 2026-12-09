@@ -1,10 +1,15 @@
 import { Link } from "@tanstack/react-router";
+import { Button } from "@/components/ui/button";
+import { failureSaid, loadFailure } from "@/lib/load-failure";
 import { relativeTime } from "@/lib/relative-time";
-import type { RoutineRecord, RoutineRunRecord } from "@/lib/routines/queries";
+import {
+  conversationOpens,
+  type RoutineRecord,
+  type RoutineRunRecord,
+} from "@/lib/routines/queries";
 import { runSourceLabel } from "@/lib/routines/run-source";
 import { cn } from "@/lib/utils";
 import { useRoutineRuns } from "./use-routine-runs";
-import { failureSaid } from "@/lib/load-failure";
 
 /*
  * What a routine has done, where a person sees a routine: its own row on the Routines list, and each
@@ -35,7 +40,7 @@ function lastRunLabel(lastRun: RoutineRecord["lastRun"]): {
   }
   if (lastRun.status === null) {
     return {
-      text: "Running…",
+      text: "Running now",
       className: "text-muted-foreground",
       dot: "animate-pulse bg-muted-foreground",
     };
@@ -115,7 +120,7 @@ const RUN_STATUS: Record<
   { text: string; dot: string; className: string }
 > = {
   running: {
-    text: "Running",
+    text: "Running now",
     dot: "animate-pulse bg-muted-foreground",
     className: "",
   },
@@ -130,7 +135,7 @@ const RUN_STATUS: Record<
     dot: "bg-warning",
     className: "text-warning",
   },
-  waiting: { text: "Waiting for you", dot: "bg-sky-500", className: "" },
+  waiting: { text: "Waiting for you", dot: "bg-warning", className: "" },
 };
 
 /** How a run's status reads on its row. Nothing for one a newer server sends that this app doesn't know. */
@@ -176,7 +181,7 @@ export function RoutineRuns({ routine }: { routine: RoutineRecord }) {
             <span className="text-muted-foreground">
               {runSourceLabel(run.source)} · {relativeTime(run.startedAt)}
             </span>
-            {routine.conversation.gone ? null : (
+            {conversationOpens(routine) ? (
               <Link
                 className="text-muted-foreground underline underline-offset-2 hover:text-foreground"
                 params={{ channelId: routine.conversation.id }}
@@ -184,7 +189,7 @@ export function RoutineRuns({ routine }: { routine: RoutineRecord }) {
               >
                 Open conversation
               </Link>
-            )}
+            ) : null}
             {run.error ? (
               <span className="basis-full text-muted-foreground">
                 {run.error}
@@ -193,6 +198,45 @@ export function RoutineRuns({ routine }: { routine: RoutineRecord }) {
           </li>
         );
       })}
+      {runs.hasNextPage ? (
+        <li>
+          <MoreRuns runs={runs} />
+        </li>
+      ) : null}
     </ul>
+  );
+}
+
+/**
+ * Show more, under a run history that has older runs than it shows: the next page, read when asked
+ * for. A history only grows, so it is never read to its end by itself. Nothing when every run is
+ * shown.
+ */
+export function MoreRuns({
+  runs,
+}: {
+  runs: Pick<
+    ReturnType<typeof useRoutineRuns>,
+    "hasNextPage" | "isFetchingNextPage" | "isFetchNextPageError" | "error"
+  > & { fetchNextPage: () => unknown };
+}) {
+  if (!runs.hasNextPage) return null;
+  return (
+    <div className="mt-3 flex flex-col items-start gap-2">
+      {runs.isFetchNextPageError ? (
+        <p className="text-destructive text-sm" role="alert">
+          {loadFailure(runs.error, "Couldn't load more runs. Try again.")}
+        </p>
+      ) : null}
+      <Button
+        disabled={runs.isFetchingNextPage}
+        onClick={() => void runs.fetchNextPage()}
+        size="sm"
+        type="button"
+        variant="outline"
+      >
+        Show more
+      </Button>
+    </div>
   );
 }

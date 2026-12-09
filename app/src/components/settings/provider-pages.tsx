@@ -1,14 +1,12 @@
-import {
-  IconAlertTriangle,
-  IconChevronRight,
-  IconPlugConnectedX,
-  IconSparkles,
-  IconStar,
-} from "@tabler/icons-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { type ComponentProps, Fragment, useState } from "react";
 import { CONNECT_YOUR_AI_PATH } from "@/components/channels/add-model-key-link";
+import {
+  IconAlertTriangle,
+  IconChevronRight,
+  IconSparkles,
+} from "@/components/icons";
 import {
   PageEmpty,
   PageRows,
@@ -22,10 +20,10 @@ import {
   ItemContent,
   ItemDescription,
   ItemFooter,
-  ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
+import { useCanConnectProviders } from "@/lib/ai-connection/can-connect";
 import {
   type AiConnectionOwner,
   connectionName,
@@ -61,8 +59,9 @@ import {
   type PersonalAiConnection,
   personalAiConnectionQueryOptions,
 } from "@/lib/ai-connection/queries";
-import { desktopShell } from "@/lib/desktop/shell";
-import { failureSaid } from "@/lib/load-failure";
+import { failureSaid, loadFailure } from "@/lib/load-failure";
+import { connectionImages, connectionImagesWords } from "@/lib/models/images";
+import { modelCatalogueQueryOptions } from "@/lib/models/queries";
 import { queryClient } from "@/query-client";
 import { AiModelSection } from "./ai-connection";
 import {
@@ -127,11 +126,8 @@ export function ProvidersSettingsPage() {
    * Nothing to set here: a member of a team OpenBot, whose admin sets the AI, in a plain browser.
    * Inside OpenBot Desktop the section draws the row from before on its own.
    */
-  const nothingHere =
-    settled &&
-    !cloud &&
-    connection.data?.editable !== true &&
-    desktopShell() === null;
+  const canConnect = useCanConnectProviders();
+  const nothingHere = settled && !canConnect;
   return (
     <PageShell
       description={
@@ -169,8 +165,17 @@ export function ProviderPage({
   const entry = providers.list.data?.connections.find(
     (connection) => connection.id === id,
   );
-  // Just connected, the list may still be the one read before it: wait for it to be read again.
-  if (providers.pending || (!entry && providers.list.isFetching))
+  /*
+   * Just connected, the list may still be the one read before it: wait for it to be read again.
+   * Coming from a switch of the one in use, too, until that read is in: the switch's answer names
+   * no entry, so the one listed may still say it isn't the default.
+   */
+  if (
+    providers.pending ||
+    (providers.list.isFetching &&
+      (!entry ||
+        (connected === "in-use" && !providers.list.isFetchedAfterMount)))
+  )
     return (
       <PageShell backButton={back} title={nameFromAddress(id)}>
         {null}
@@ -318,9 +323,6 @@ function ProviderDetails({
          */
         <PageRows>
           <Item role="alert" size="sm">
-            <ItemMedia variant="icon">
-              <IconAlertTriangle className="text-destructive" />
-            </ItemMedia>
             <ItemContent>
               <ItemTitle>{GOOGLE_SIGN_IN_ENDED.title}</ItemTitle>
               <ItemDescription className="line-clamp-none">
@@ -348,9 +350,6 @@ function ProviderDetails({
          */
         <PageRows>
           <Item role="alert" size="sm">
-            <ItemMedia variant="icon">
-              <IconAlertTriangle className="text-destructive" />
-            </ItemMedia>
             <ItemContent>
               <ItemTitle>{PROVIDER_RETIRED.title}</ItemTitle>
               <ItemDescription className="line-clamp-none">
@@ -389,20 +388,27 @@ function ProviderDetails({
                   <ItemTitle>{detail.label}</ItemTitle>
                 </ItemContent>
                 <ItemActions className="min-w-0">
-                  <span className="truncate text-muted-foreground text-sm">
+                  <span className="text-end text-muted-foreground text-sm [overflow-wrap:anywhere]">
                     {detail.value}
                   </span>
                 </ItemActions>
               </Item>
             </Fragment>
           ))}
+          {/* Whether it makes pictures: only of a connection that can run, since one that can't makes none. */}
+          {entry.ready && !retired && !gone ? (
+            <>
+              {described?.details.length ? <Separator /> : null}
+              <ImagesRow provider={entry.provider} />
+            </>
+          ) : null}
           {/*
            * A retired sign-in's way on is the notice's button above: it is the change. A retired
            * provider has no change at all.
            */}
           {retired || gone ? null : (
             <>
-              {described?.details.length ? <Separator /> : null}
+              {described?.details.length || entry.ready ? <Separator /> : null}
               <Item
                 render={<Link {...paths.change(entry.id, scope)} />}
                 size="sm"
@@ -433,9 +439,6 @@ function ProviderDetails({
         <PageSection title="Default">
           <PageRows>
             <Item size="sm">
-              <ItemMedia variant="icon">
-                <IconStar />
-              </ItemMedia>
               <ItemContent>
                 <ItemTitle>Make it the default</ItemTitle>
                 <ItemDescription>
@@ -469,9 +472,6 @@ function ProviderDetails({
         <PageSection title="Disconnect">
           <PageRows>
             <Item size="sm">
-              <ItemMedia variant="icon">
-                <IconPlugConnectedX />
-              </ItemMedia>
               <ItemContent>
                 <ItemTitle>Disconnect {name}</ItemTitle>
                 <ItemDescription className="line-clamp-none">
@@ -547,6 +547,42 @@ function ProviderDetails({
         </PageSection>
       ) : null}
     </PageShell>
+  );
+}
+
+/**
+ * Whether this connection makes pictures, read-only: the image model Bots use, or that it has none.
+ * Nothing to set: OpenBot picks the model itself, and a person can ask for another by name.
+ */
+function ImagesRow({ provider }: { provider: string }) {
+  const catalogue = useQuery(modelCatalogueQueryOptions());
+  // While the catalogue is read the row holds its place with no value: nothing to say yet.
+  const said = catalogue.data
+    ? connectionImagesWords(connectionImages(catalogue.data, provider))
+    : null;
+  return (
+    <Item size="sm">
+      <ItemContent>
+        <ItemTitle>Images</ItemTitle>
+      </ItemContent>
+      <ItemActions className="min-w-0">
+        {catalogue.error ? (
+          <span
+            className="text-end text-pretty text-destructive text-sm"
+            role="alert"
+          >
+            {loadFailure(
+              catalogue.error,
+              "Couldn't check. Try again in a moment.",
+            )}
+          </span>
+        ) : (
+          <span className="text-end text-muted-foreground text-sm [overflow-wrap:anywhere]">
+            {said}
+          </span>
+        )}
+      </ItemActions>
+    </Item>
   );
 }
 

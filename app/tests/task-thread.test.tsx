@@ -1,5 +1,8 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import type { Message } from "@ag-ui/core";
+import { CopilotKitProvider } from "@copilotkit/react-core/v2";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { TURN_ORIGIN_ACTIVITY } from "@openbot/shared/turn-origin";
 import {
   environmentManager,
   focusManager,
@@ -25,6 +28,7 @@ import { delay, HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
 import type { ReactNode } from "react";
 import { Streamdown } from "streamdown";
+import { ChatTranscript } from "@/components/channels/chat-transcript";
 import {
   MessageReactions,
   SentFromBot,
@@ -33,6 +37,7 @@ import {
   ThreadLinks,
 } from "@/components/tasks/task-thread";
 import { refreshTaskCards } from "@/lib/channels/use-channel-events";
+import { applyHint } from "@/lib/live/apply-hints";
 import { inAppPath, markdownComponents } from "@/lib/markdown";
 import { queryClient } from "@/query-client";
 import { settleReactWork } from "./settle-react-work";
@@ -436,6 +441,110 @@ test("a task's brief links back to the conversation that asked for it, and a che
   expect(checkIn.queryByRole("link")).toBeNull();
 });
 
+/*
+ * A task's thread now opens with the app's own line for it, not the brief in the person's name
+ * (David, 2026-12-08). That line still says which Bot sent the task and leads back to where it was
+ * asked for, as the brief's label did; the end-to-end journeys follow it into a task's thread.
+ */
+test("a task's thread opens with the app's own line, which still says which Bot sent it and leads back", async () => {
+  task = { ...task, origin: "delegated", originConversationId: "channel_main" };
+  const messages = [
+    {
+      id: "turn-origin:task",
+      role: "activity",
+      activityType: TURN_ORIGIN_ACTIVITY,
+      content: {
+        kind: "task",
+        title: "Order heirloom tomato seeds",
+        taskId: "task-1",
+      },
+    },
+    { id: "reply-1", role: "assistant", content: "Ordering them now." },
+  ] as Message[];
+  const view = draw(
+    <CopilotKitProvider runtimeUrl="http://openbot.invalid/api/copilotkit">
+      <ChatTranscript messages={messages} />
+    </CopilotKitProvider>,
+  );
+  const link = await view.findByRole("link", {
+    name: "Sent from General Assistant",
+  });
+  expect(link.getAttribute("href")).toBe("/channel/channel_main");
+  const line = view.container.querySelector(
+    '[data-slot="turn-origin"][data-kind="task"]',
+  );
+  expect(line?.textContent).toContain("Order heirloom tomato seeds");
+  // Nothing in the person's name.
+  expect(view.container.querySelector('[data-role="user"]')).toBeNull();
+  link.click();
+  await view.findByText("the thread");
+});
+
+/*
+ * NOTHING IN A PERSON'S NAME THEY DIDN'T TYPE (David, 2026-12-08). What a Bot passed on to its task
+ * from the conversation that asked, and the task carrying on once the person gave its app or was done
+ * at its browser, each sat in the task's thread as the person's own message. Each is the app's own
+ * line now: what was passed on says which Bot sent it and leads back, as the task's opening does.
+ */
+test("what a Bot passed on to its task, and the task carrying on once the person acted, are the app's own lines, never the person's", async () => {
+  task = { ...task, origin: "delegated", originConversationId: "channel_main" };
+  const origin = (id: string, content: Record<string, unknown>) => ({
+    id: `turn-origin:${id}`,
+    role: "activity",
+    activityType: TURN_ORIGIN_ACTIVITY,
+    content,
+  });
+  const messages = [
+    origin("passed", {
+      kind: "passed-on",
+      message: "Also buy the lavender seeds.",
+      taskId: "task-1",
+    }),
+    { id: "reply-1", role: "assistant", content: "Adding the lavender." },
+    origin("app", { kind: "carried-on", why: "app-ready", app: "Slack" }),
+    { id: "reply-2", role: "assistant", content: "Posted in #support." },
+    origin("browser", { kind: "carried-on", why: "handed-back" }),
+    { id: "reply-3", role: "assistant", content: "Carrying on from there." },
+    origin("declined", { kind: "carried-on", why: "declined" }),
+    { id: "reply-4", role: "assistant", content: "Doing it without." },
+    origin("secret", { kind: "carried-on", why: "typed-secret" }),
+    { id: "reply-5", role: "assistant", content: "Signed in." },
+  ] as Message[];
+  const view = draw(
+    <CopilotKitProvider runtimeUrl="http://openbot.invalid/api/copilotkit">
+      <ChatTranscript messages={messages} />
+    </CopilotKitProvider>,
+  );
+  const link = await view.findByRole("link", {
+    name: "Sent from General Assistant",
+  });
+  expect(link.getAttribute("href")).toBe("/channel/channel_main");
+  const lines = [
+    ...view.container.querySelectorAll('[data-slot="turn-origin"]'),
+  ].map((line) => [line.getAttribute("data-kind"), line.textContent]);
+  expect(lines).toEqual([
+    ["passed-on", "Sent from General AssistantAlso buy the lavender seeds."],
+    [
+      "carried-on",
+      "Slack is ready for this Bot.The task carries on from the step that needed it.",
+    ],
+    [
+      "carried-on",
+      "You handed the Bot's browser back.The task carries on from the page as it is now.",
+    ],
+    [
+      "carried-on",
+      "You chose not to take over the Bot's browser.The task carries on without it.",
+    ],
+    [
+      "carried-on",
+      "You typed what it asked for into the page.The task carries on from the page as it is now.",
+    ],
+  ]);
+  // Nothing in the person's name.
+  expect(view.container.querySelector('[data-role="user"]')).toBeNull();
+});
+
 /** An ISO time this many seconds before now, as the server stamps a task. */
 const ago = (seconds: number) =>
   new Date(Date.now() - seconds * 1000).toISOString();
@@ -458,8 +567,12 @@ test("one card follows its task through every state without a reload: working, n
     lastActivityAt: ago(4),
   };
   // The card is drawn once and never drawn again: every change below reaches this one card.
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
   const view = draw(
     <TaskCard channelId="channel_task" taskId="task-1" title="Order seeds" />,
+    client,
   );
   await view.findByText("Working");
   expect(stateOf(view)).toBe("working");
@@ -478,7 +591,11 @@ test("one card follows its task through every state without a reload: working, n
   // Nothing is counted while it waits on the person.
   expect(elapsedOf(view)).toBeUndefined();
 
-  // The person stops it in its thread. Its status is failed, and the card does not call it a failure.
+  /*
+   * The person stops it in its thread. Its status is failed, and the card does not call it a failure.
+   * Waiting on the person is not moving, so the card does not read it every few seconds meanwhile:
+   * the server's word that what waits on the person changed (`needsYou`) reads it again.
+   */
   task = {
     ...task,
     status: "failed",
@@ -487,6 +604,7 @@ test("one card follows its task through every state without a reload: working, n
     failedAt: ago(1),
     stoppedAt: ago(1),
   };
+  applyHint(client, { changed: ["needsYou"] });
   await view.findByText("Stopped", {}, { timeout: 6_000 });
   expect(stateOf(view)).toBe("stopped");
   expect(view.queryByText("Couldn't finish")).toBeNull();
@@ -1102,4 +1220,82 @@ test("a task handed to an agent names it on its card and in its thread, and a ta
   );
   await plain.findByText(/Sent from/);
   expect(plain.container.querySelector("[data-slot=task-agent]")).toBeNull();
+});
+
+/*
+ * Found on OpenBot Cloud, 30 Nov: a conversation moved in from another OpenBot carried the cards of
+ * tasks that stayed behind, so every read of them was refused as not found. Each card asked again on
+ * every mount and on every work event, and said Working for ever.
+ */
+test("a task this OpenBot has no such task for is asked about once, and its cards draw nothing", async () => {
+  // As the app is set up: a failed read is tried once more.
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: 1 } },
+  });
+  const asked = () =>
+    requests.filter((request) => request.endsWith("/tasks/task-moved")).length;
+  const conversation = (
+    <>
+      <TaskCard
+        channelId="channel_moved"
+        taskId="task-moved"
+        title="Compare venues"
+      />
+      <TaskReport kind="needs" taskId="task-moved">
+        <p>Which venue should I book?</p>
+      </TaskReport>
+    </>
+  );
+  const view = draw(conversation, client);
+  await view.findByText("Which venue should I book?");
+  await waitFor(() => expect(asked()).toBe(1));
+  // Past the retry's wait: no card that says Working for ever, and no Needs you frame.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  expect(asked()).toBe(1);
+  expect(view.container.querySelector("[data-slot=task-card]")).toBeNull();
+  expect(view.queryByText("Working")).toBeNull();
+  expect(view.queryByText("Needs you")).toBeNull();
+  expect(view.queryByRole("button", { name: /thread/ })).toBeNull();
+
+  // Drawn again, as scrolling the conversation does, it is not asked about again.
+  cleanup();
+  const again = draw(conversation, client);
+  await again.findByText("Which venue should I book?");
+  // Nor on a work event in its conversation.
+  act(() =>
+    refreshTaskCards(client, {
+      channelId: "channel_moved",
+      lastMessage: null,
+      lastMessageAt: null,
+      lastMessageAgentId: null,
+      work: [],
+      workAt: "2026-11-30T19:13:17.000000Z",
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  expect(asked()).toBe(1);
+  expect(again.container.querySelector("[data-slot=task-card]")).toBeNull();
+}, 15_000);
+
+test("a task's card stays when its read fails for a reason other than not found", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  server.use(
+    http.get(
+      "*/api/v2/organizations/:organizationId/tasks/task-broken",
+      () => new HttpResponse(null, { status: 500 }),
+      { once: true },
+    ),
+  );
+  const view = draw(
+    <TaskCard channelId="channel_x" taskId="task-broken" title="Draft plan" />,
+    client,
+  );
+  // Not taken for a task that isn't here: the card stays.
+  await waitFor(() =>
+    expect(
+      view.container.querySelector("[data-slot=task-card]"),
+    ).not.toBeNull(),
+  );
 });

@@ -1,4 +1,4 @@
-import type { Icon } from "@tabler/icons-react";
+import type { Icon } from "@/components/icons";
 import { type MutationKey, useMutationState } from "@tanstack/react-query";
 import { type LinkProps, Navigate } from "@tanstack/react-router";
 import { LoadingRows } from "@/components/layout/loading-rows";
@@ -9,7 +9,7 @@ import { loadFailure } from "@/lib/load-failure";
 const WORDS = {
   goal: { title: "Goal", noun: "goal" },
   routine: { title: "Routine", noun: "routine" },
-  "check-in": { title: "Check-in", noun: "check-in" },
+  "check-in": { title: "Proactive check", noun: "proactive check" },
 } as const;
 
 /**
